@@ -1,0 +1,63 @@
+# Build output
+/dist/
+*.dll
+*.asi
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Compiled Pawn
+*.amx
+*.lst
+*.asm
+
+# Custom model assets (add your own .dff / .txd locally)
+/models/*
+!/models/.gitkeep
+!/models/README.txt
+*.dff
+*.txd
+
+# Server runtime and configuration
+server.cfg
+server_log.txt
+scriptfiles/
+npcmodes/
+plugins/
+users.json
+
+# Client runtime and cache
+cvs_cache/
+*.log
+
+# Secrets and local environment
+.env
+.env.*
+*.key
+*.pem
+*.local
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.code-workspace
+*.sublime-*
+*.swp
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Archives and temporary files
+*.rar
+*.zip
+*.7z
+*.tmp
+*.bak
