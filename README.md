@@ -6,6 +6,7 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 
 ## Table of contents
 
+- [Preview](#preview)
 - [Overview](#overview)
 - [How it works](#how-it-works)
 - [Repository structure](#repository-structure)
@@ -18,6 +19,12 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 - [Troubleshooting](#troubleshooting)
 - [Reporting issues](#reporting-issues)
 - [Acknowledgements](#acknowledgements)
+
+## Preview
+
+![Custom vehicles spawned in game](docs/preview.png)
+
+Custom models 20001 to 20004 spawned in game with `/vehmodel`. Each custom model is built on a standard GTA: San Andreas vehicle (base IDs 411, 451, 463 and 560), so it keeps the handling and physics of that vehicle.
 
 ## Overview
 
@@ -55,6 +62,7 @@ CustomVehicle/
 |-- example/
 |   |-- cvs.inc           Pawn include (copy to pawno/include)
 |   `-- example.pwn       Example gamemode with the /vehmodel command
+|-- docs/                 Images used by this README
 |-- models/               Place your .dff and .txd files here (ignored by Git)
 |-- dist/                 Build output (ignored by Git)
 |-- build.sh              Builds the server and client plugins into dist/
