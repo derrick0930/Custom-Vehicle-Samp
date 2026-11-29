@@ -25,7 +25,7 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 | --- | --- | --- |
 | Server plugin (`server/`) | `cvs.dll` | Registers models, validates them and serves them to clients over HTTP |
 | Client plugin (`client/`) | `vehskin.asi` | Downloads and caches models, then applies them to vehicles in game |
-| Gamemode include (`gamemode/`) | `cvs.inc` | Pawn API used to create and track custom vehicles |
+| Gamemode include (`example/`) | `cvs.inc` | Pawn API used to create and track custom vehicles |
 
 Key features:
 
@@ -52,11 +52,13 @@ CustomVehicle/
 |-- server/
 |   |-- main.cpp          Server plugin source (cvs.dll)
 |   `-- sdk/              SA-MP plugin SDK headers and sources
-|-- gamemode/
+|-- example/
 |   |-- cvs.inc           Pawn include (copy to pawno/include)
 |   `-- example.pwn       Example gamemode with the /vehmodel command
 |-- models/               Place your .dff and .txd files here (ignored by Git)
 |-- dist/                 Build output (ignored by Git)
+|-- build.sh              Builds the server and client plugins into dist/
+|-- .gitattributes
 |-- .gitignore
 `-- README.md
 ```
@@ -68,11 +70,11 @@ CustomVehicle/
 | Requirement | Notes |
 | --- | --- |
 | Windows 10 or later | Required to build and run the plugins |
-| PowerShell | The build commands below are written for PowerShell (the backtick is the line continuation character) |
+| Git for Windows | Provides `git` and Git Bash, which runs `build.sh` (an MSYS2 shell also works) |
 | Clang (`clang++`) | Must be able to target `i686-w64-windows-gnu`. Both SA-MP and GTA: San Andreas are 32-bit, so a 64-bit target will not work |
 | MinGW-w64 runtime for i686 | Headers, import libraries and static `winpthread`. For example, install MSYS2 and then `pacman -S --needed mingw-w64-i686-toolchain mingw-w64-i686-clang`, and add its `mingw32\bin` folder to `PATH` |
 | SA-MP server package | Supplies `pawno` (the Pawn compiler) for the example gamemode |
-| `zcmd.inc` | Only needed to compile `gamemode/example.pwn` |
+| `zcmd.inc` | Only needed to compile `example/example.pwn` |
 
 Confirm that the compiler is available:
 
@@ -90,13 +92,61 @@ clang++ --version
 
 ## Building
 
-Run all commands from the repository root in PowerShell. Both plugins are written to `dist/`.
+`build.sh` compiles the server plugin and the client plugin in one go and writes both to `dist/`.
+
+### Quick start
+
+1. Install the build tools listed under [Requirements](#requirements), including Git for Windows.
+2. Open **Git Bash** and download the project:
+
+   ```sh
+   git clone https://github.com/derrick0930/Costum-Vehicle-Samp.git
+   cd Costum-Vehicle-Samp
+   ```
+
+   If you downloaded a ZIP instead, extract it and run `cd` into the extracted folder (for example `cd CustomVehicle`).
+
+3. Check that the compiler is found:
+
+   ```sh
+   clang++ --version
+   ```
+
+4. Run the build script:
+
+   ```sh
+   ./build.sh
+   ```
+
+   If the script is not executable on your system, run `bash build.sh` instead. From PowerShell, use `bash .\build.sh`.
+
+5. Collect the results from the `dist/` folder:
+
+   | File | Goes to |
+   | --- | --- |
+   | `dist/cvs.dll` | The `plugins/` folder of your SA-MP server |
+   | `dist/vehskin.asi` | The GTA: San Andreas folder on each player's PC |
+
+### Script options
+
+| Command | Action |
+| --- | --- |
+| `./build.sh` | Builds the server plugin and the client plugin |
+| `./build.sh server` | Builds only `dist/cvs.dll` |
+| `./build.sh client` | Builds only `dist/vehskin.asi` |
+| `./build.sh clean` | Removes the built files from `dist/` |
+
+The script stops at the first error. To use a different compiler, set `CXX`, for example `CXX=/c/llvm/bin/clang++ ./build.sh`.
+
+### Manual build
+
+The script runs the commands below. Use them if you prefer to build step by step. Run them from the repository root in PowerShell, where the backtick is the line continuation character.
 
 ```powershell
 New-Item -ItemType Directory -Force dist | Out-Null
 ```
 
-### Server plugin (`cvs.dll`)
+Server plugin (`cvs.dll`):
 
 ```powershell
 clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
@@ -110,7 +160,7 @@ clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
 
 The `--kill-at` linker option removes the `@N` suffix from exported names, so the plugin exposes `Load`, `Unload`, `Supports`, `AmxLoad` and `AmxUnload` exactly as SA-MP expects. No `.def` file is needed.
 
-### Client plugin (`vehskin.asi`)
+Client plugin (`vehskin.asi`):
 
 ```powershell
 clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
@@ -124,7 +174,7 @@ clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
 
 ### Note on `client/build.ps1`
 
-The PowerShell script in `client/` is kept unchanged from the original project. It uses a different library set (it does not link `winhttp` or `winpthread`), so use the commands above for a working build.
+The PowerShell script in `client/` is kept unchanged from the original project. It uses a different library set (it does not link `winhttp` or `winpthread`), so use `build.sh` or the manual commands above for a working build.
 
 ## Installation
 
@@ -137,7 +187,7 @@ The PowerShell script in `client/` is kept unchanged from the original project. 
    plugins cvs
    ```
 
-3. Copy `gamemode/cvs.inc` to `pawno/include/`.
+3. Copy `example/cvs.inc` to `pawno/include/`.
 4. Create a `models/` folder in the server root (next to `samp-server.exe`) and place your `.dff` and `.txd` files in it.
 5. Open the game port for TCP as well as UDP in your firewall.
 
@@ -177,7 +227,7 @@ The file names passed to `CVS_AddModel` are resolved inside the server `models/`
 
 ### Example gamemode
 
-`gamemode/example.pwn` registers two sample models and provides a test command:
+`example/example.pwn` registers two sample models and provides a test command:
 
 | Command | Result |
 | --- | --- |
@@ -220,6 +270,7 @@ A registration is rejected, and a message is written to the server log, when the
 | `Model ... skipped, file not found in models/` in the server log | The `.dff` or `.txd` is missing, or the folder is not next to the server executable |
 | Models never download | TCP is blocked on the game port. Open the port for TCP in the firewall and any hosting panel |
 | Linker error about `winhttp` or `pthread` | Wrong toolchain or missing runtime. Use an i686 target with the MinGW-w64 runtime and static `winpthread`, as described under Building |
+| `$'\r': command not found` when running `build.sh` | Git converted the line endings to CRLF. Run `dos2unix build.sh`, or re-clone after running `git config --global core.autocrlf false`. The included `.gitattributes` prevents this for new clones |
 | Plugin fails to load on the server | The server and the DLL must both be 32-bit. Check that `plugins cvs` is present in `server.cfg` and that the plugin was built with `--kill-at` |
 
 The client writes a diagnostic log to `Documents\GTA San Andreas User Files\SAMP\cvs_cache\vehskin.log`. Include it when reporting a problem.
