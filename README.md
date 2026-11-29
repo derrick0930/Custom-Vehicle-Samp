@@ -16,6 +16,7 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 - [API reference](#api-reference)
 - [Limits and assumptions](#limits-and-assumptions)
 - [Troubleshooting](#troubleshooting)
+- [Reporting issues](#reporting-issues)
 - [Acknowledgements](#acknowledgements)
 
 ## Overview
@@ -50,7 +51,6 @@ CustomVehicle/
 |   `-- build.ps1         Legacy build script (see the note under Building)
 |-- server/
 |   |-- main.cpp          Server plugin source (cvs.dll)
-|   |-- plugin.def        Export definitions for the SA-MP plugin interface
 |   `-- sdk/              SA-MP plugin SDK headers and sources
 |-- gamemode/
 |   |-- cvs.inc           Pawn include (copy to pawno/include)
@@ -67,23 +67,17 @@ CustomVehicle/
 
 | Requirement | Notes |
 | --- | --- |
-| Windows 10 or later | Required to run the resulting plugins |
-| [MSYS2](https://www.msys2.org/) | Provides the MinGW-w64 toolchain |
-| MinGW-w64 i686 toolchain | 32-bit target with POSIX threads, GCC supporting C++17. Both SA-MP and GTA: San Andreas are 32-bit, so a 64-bit compiler will not work |
+| Windows 10 or later | Required to build and run the plugins |
+| PowerShell | The build commands below are written for PowerShell (the backtick is the line continuation character) |
+| Clang (`clang++`) | Must be able to target `i686-w64-windows-gnu`. Both SA-MP and GTA: San Andreas are 32-bit, so a 64-bit target will not work |
+| MinGW-w64 runtime for i686 | Headers, import libraries and static `winpthread`. For example, install MSYS2 and then `pacman -S --needed mingw-w64-i686-toolchain mingw-w64-i686-clang`, and add its `mingw32\bin` folder to `PATH` |
 | SA-MP server package | Supplies `pawno` (the Pawn compiler) for the example gamemode |
 | `zcmd.inc` | Only needed to compile `gamemode/example.pwn` |
 
-Install the toolchain from the **MSYS2 MINGW32** shell:
-
-```sh
-pacman -Syu
-pacman -S --needed mingw-w64-i686-toolchain
-```
-
 Confirm that the compiler is available:
 
-```sh
-g++ --version
+```powershell
+clang++ --version
 ```
 
 ### Runtime
@@ -96,45 +90,41 @@ g++ --version
 
 ## Building
 
-All commands are run from the **MSYS2 MINGW32** shell, starting in the repository root. The `dist/` folder receives the output.
+Run all commands from the repository root in PowerShell. Both plugins are written to `dist/`.
 
-```sh
-mkdir -p dist
-```
-
-### Client plugin (`vehskin.asi`)
-
-```sh
-cd client
-g++ -shared -std=c++17 -O2 -static -static-libgcc -static-libstdc++ \
-    -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-    main.cpp \
-    -lwinhttp -luser32 -lgdi32 -lcomctl32 \
-    -o ../dist/vehskin.asi
-cd ..
+```powershell
+New-Item -ItemType Directory -Force dist | Out-Null
 ```
 
 ### Server plugin (`cvs.dll`)
 
-```sh
-cd server
-g++ -shared -std=c++17 -O2 -static -static-libgcc -static-libstdc++ \
-    main.cpp sdk/amxplugin.cpp sdk/amxplugin2.cpp plugin.def \
-    -I . \
-    -lws2_32 \
-    -o ../dist/cvs.dll
-cd ..
+```powershell
+clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
+  -static -static-libgcc -static-libstdc++ -I. `
+  .\server\main.cpp .\server\sdk\amxplugin.cpp `
+  "-Wl,--kill-at" `
+  "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" `
+  -lws2_32 `
+  -o .\dist\cvs.dll
 ```
 
-The linker may print `resolving _Load by linking to _Load@4` style warnings. They are expected and harmless: `plugin.def` is what exports the plugin functions under their undecorated names.
+The `--kill-at` linker option removes the `@N` suffix from exported names, so the plugin exposes `Load`, `Unload`, `Supports`, `AmxLoad` and `AmxUnload` exactly as SA-MP expects. No `.def` file is needed.
 
-### Cross-compiling on Linux
+### Client plugin (`vehskin.asi`)
 
-Install `g++-mingw-w64-i686-posix`, then use `i686-w64-mingw32-g++-posix` in place of `g++` in the commands above. The POSIX thread variant is required because the plugins use `std::thread` and `std::mutex`.
+```powershell
+clang++ --target=i686-w64-windows-gnu -shared -std=c++17 -O2 `
+  -static -static-libgcc -static-libstdc++ `
+  -fno-exceptions -fno-rtti -fno-threadsafe-statics `
+  .\client\main.cpp `
+  "-Wl,-Bstatic" -lwinpthread "-Wl,-Bdynamic" `
+  -lwinhttp -luser32 -lgdi32 -lcomctl32 `
+  -o .\dist\vehskin.asi
+```
 
 ### Note on `client/build.ps1`
 
-The PowerShell script in `client/` is kept unchanged from the original project. It targets a different toolchain and a different library set, so use the commands above for a verified build.
+The PowerShell script in `client/` is kept unchanged from the original project. It uses a different library set (it does not link `winhttp` or `winpthread`), so use the commands above for a working build.
 
 ## Installation
 
@@ -229,13 +219,21 @@ A registration is rejected, and a message is written to the server log, when the
 | Custom vehicle appears as the base model | The client plugin is not loaded. Check that `vehskin.asi` is in the GTA folder and that an ASI loader is installed |
 | `Model ... skipped, file not found in models/` in the server log | The `.dff` or `.txd` is missing, or the folder is not next to the server executable |
 | Models never download | TCP is blocked on the game port. Open the port for TCP in the firewall and any hosting panel |
-| Linker error about `winhttp` or `pthread` | Wrong toolchain. Use the i686 MinGW-w64 build with POSIX threads, as described under Building |
-| Plugin fails to load on the server | The server and the DLL must both be 32-bit. Check that `plugins cvs` is present in `server.cfg` |
+| Linker error about `winhttp` or `pthread` | Wrong toolchain or missing runtime. Use an i686 target with the MinGW-w64 runtime and static `winpthread`, as described under Building |
+| Plugin fails to load on the server | The server and the DLL must both be 32-bit. Check that `plugins cvs` is present in `server.cfg` and that the plugin was built with `--kill-at` |
 
 The client writes a diagnostic log to `Documents\GTA San Andreas User Files\SAMP\cvs_cache\vehskin.log`. Include it when reporting a problem.
+
+## Reporting issues
+
+If you hit an error, please open an issue at <https://github.com/derrick0930/Costum-Vehicle-Samp/issues> and include:
+
+- What you were doing (building, installing the server, connecting as a client) and what you expected to happen.
+- The full error output, copied as text rather than described.
+- For build errors: the exact command you ran and the output of `clang++ --version`.
+- For runtime errors: the relevant lines of the server log and the client log (`vehskin.log`, see above).
+- Your SA-MP version and your operating system.
 
 ## Acknowledgements
 
 The `server/sdk/` folder contains the SA-MP plugin SDK, copyright SA-MP Team, and the Pawn abstract machine headers it depends on. These files remain under their original terms.
-#   C o s t u m - V e h i c l e - S a m p  
- 
