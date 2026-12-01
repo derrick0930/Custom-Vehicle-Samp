@@ -18,12 +18,28 @@ extern void* pAMXFunctions;
 struct Model {
     int id;
     int base;
+    std::string name;
     std::string dff;
     std::string txd;
+    std::string ifp;
     std::string dffData;
     std::string txdData;
+    std::string ifpData;
     unsigned dffCrc;
     unsigned txdCrc;
+    unsigned ifpCrc = 0;
+    float hlX = 0.0f, hlY = 0.0f, hlZ = 0.0f;
+    float tlX = 0.0f, tlY = 0.0f, tlZ = 0.0f;
+    float fwY = 0.0f, fwZ = 0.0f, rwY = 0.0f, rwZ = 0.0f;
+};
+
+struct PlayerProgress {
+    int phase = 0;
+    int done = 0;
+    int total = 0;
+    float kbps = 0.0f;
+    std::string rows;
+    bool notifiedDone = false;
 };
 
 struct Veh {
@@ -34,6 +50,7 @@ struct Veh {
 static std::mutex g_mu;
 static std::map<int, Model> g_models;
 static std::map<int, Veh> g_vehicles;
+static std::map<std::string, PlayerProgress> g_progress;
 static std::atomic<bool> g_run{false};
 static SOCKET g_listen = INVALID_SOCKET;
 static std::thread g_thread;
@@ -108,13 +125,16 @@ static void Respond(SOCKET s, int code, const char* type, const std::string& bod
 
 static std::string BuildManifest() {
     std::string out;
-    char line[512];
+    char line[768];
     std::lock_guard<std::mutex> lk(g_mu);
     for (auto& kv : g_models) {
         const Model& m = kv.second;
-        snprintf(line, sizeof line, "M|%d|%d|%s|%s|%u|%u|%u|%u\n", m.id, m.base,
-                 m.dff.c_str(), m.txd.c_str(), (unsigned)m.dffData.size(),
-                 (unsigned)m.txdData.size(), m.dffCrc, m.txdCrc);
+        snprintf(line, sizeof line,
+                 "M|%d|%d|%s|%s|%u|%u|%u|%u|%s|%u|%u|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f|%.3f\n",
+                 m.id, m.base, m.dff.c_str(), m.txd.c_str(),
+                 (unsigned)m.dffData.size(), (unsigned)m.txdData.size(), m.dffCrc, m.txdCrc,
+                 m.ifp.c_str(), (unsigned)m.ifpData.size(), m.ifpCrc,
+                 m.hlX, m.hlY, m.hlZ, m.tlX, m.tlY, m.tlZ, m.fwY, m.fwZ, m.rwY, m.rwZ);
         out += line;
     }
     return out;
@@ -137,33 +157,58 @@ static bool FindFile(const std::string& name, std::string& data) {
     for (auto& kv : g_models) {
         if (kv.second.dff == name) { data = kv.second.dffData; return true; }
         if (kv.second.txd == name) { data = kv.second.txdData; return true; }
+        if (kv.second.ifp == name) { data = kv.second.ifpData; return true; }
     }
     return false;
+}
+
+static void HandleProgress(const std::string& req, const std::string& body) {
+    std::string pname;
+    size_t q = req.find("?n=");
+    if (q != std::string::npos) pname = req.substr(q + 3);
+    if (pname.empty() || pname.size() > 32) return;
+
+    PlayerProgress pr;
+    size_t nl = body.find('\n');
+    std::string header = (nl == std::string::npos) ? body : body.substr(0, nl);
+    sscanf(header.c_str(), "%d|%d|%d|%f", &pr.phase, &pr.done, &pr.total, &pr.kbps);
+    if (nl != std::string::npos) pr.rows = body.substr(nl + 1);
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    pr.notifiedDone = false;
+    g_progress[pname] = std::move(pr);
 }
 
 static void Handle(SOCKET c) {
     DWORD to = 8000;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof to);
-    char buf[2048];
+    char buf[8192];
     int n = recv(c, buf, sizeof buf - 1, 0);
     if (n > 0) {
         buf[n] = 0;
-        std::string path;
-        if (strncmp(buf, "GET ", 4) == 0) {
-            const char* p = buf + 4;
-            const char* e = strchr(p, ' ');
-            if (e) path.assign(p, e - p);
+        std::string req(buf, n);
+        std::string method, path;
+        size_t sp1 = req.find(' ');
+        if (sp1 != std::string::npos) {
+            method = req.substr(0, sp1);
+            size_t sp2 = req.find(' ', sp1 + 1);
+            if (sp2 != std::string::npos) path = req.substr(sp1 + 1, sp2 - sp1 - 1);
         }
-        if (path == "/manifest") {
+        if (method == "GET" && path == "/manifest") {
             Respond(c, 200, "text/plain", BuildManifest());
-        } else if (path == "/vehicles") {
+        } else if (method == "GET" && path == "/vehicles") {
             Respond(c, 200, "text/plain", BuildVehicles());
-        } else if (path.compare(0, 7, "/files/") == 0) {
+        } else if (method == "GET" && path.compare(0, 7, "/files/") == 0) {
             std::string name = path.substr(7);
             std::string data;
             if (SafeName(name) && FindFile(name, data)) Respond(c, 200, "application/octet-stream", data);
             else Respond(c, 404, "text/plain", "");
+        } else if (method == "POST" && path.compare(0, 9, "/progress") == 0) {
+            size_t hdrEnd = req.find("\r\n\r\n");
+            std::string body = (hdrEnd != std::string::npos) ? req.substr(hdrEnd + 4) : "";
+            HandleProgress(path, body);
+            Respond(c, 200, "text/plain", "OK");
         } else {
             Respond(c, 404, "text/plain", "");
         }
@@ -291,14 +336,150 @@ static cell AMX_NATIVE_CALL n_CVS_ClearVehicle(AMX* amx, cell* p) {
     return g_vehicles.erase((int)p[1]) ? 1 : 0;
 }
 
+static cell AMX_NATIVE_CALL n_CVS_SetModelAnim(AMX* amx, cell* p) {
+    int id = (int)p[1];
+    std::string ifp = GetStr(amx, p[2]);
+    if (!SafeName(ifp)) return 0;
+    std::string data;
+    if (!ReadFileAll("models/" + ifp, data)) {
+        logprintf(" [CVS] Anim %d skipped, file not found in models/: %s", id, ifp.c_str());
+        return 0;
+    }
+    unsigned crc = Crc32(data);
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_models.find(id);
+    if (it == g_models.end()) return 0;
+    it->second.ifp = ifp;
+    it->second.ifpData = std::move(data);
+    it->second.ifpCrc = crc;
+    return 1;
+}
+
+static std::string TrimStr(const std::string& s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+static bool LoadModelFromIni(int id, const std::string& dir, Model& m) {
+    std::string ini;
+    if (!ReadFileAll(dir + "/model.ini", ini)) return false;
+    m = Model{};
+    m.id = id;
+    std::string sec;
+    size_t pos = 0;
+    while (pos < ini.size()) {
+        size_t nl = ini.find('\n', pos);
+        std::string line = TrimStr(nl == std::string::npos ? ini.substr(pos) : ini.substr(pos, nl - pos));
+        pos = (nl == std::string::npos) ? ini.size() : nl + 1;
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            sec = TrimStr(line.substr(1, line.size() - 2));
+            for (char& c : sec) c = (char)tolower((unsigned char)c);
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string k = TrimStr(line.substr(0, eq));
+        std::string v = TrimStr(line.substr(eq + 1));
+        for (char& c : k) c = (char)tolower((unsigned char)c);
+        if (sec == "model") {
+            if (k == "name") m.name = v;
+            else if (k == "visualbase" || k == "base") m.base = atoi(v.c_str());
+            else if (k == "dff") m.dff = v;
+            else if (k == "txd") m.txd = v;
+            else if (k == "ifp") m.ifp = v;
+        } else if (sec == "lighting") {
+            if (k == "headlightoffsetx") m.hlX = (float)atof(v.c_str());
+            else if (k == "headlightoffsety") m.hlY = (float)atof(v.c_str());
+            else if (k == "headlightoffsetz") m.hlZ = (float)atof(v.c_str());
+            else if (k == "taillightoffsetx") m.tlX = (float)atof(v.c_str());
+            else if (k == "taillightoffsety") m.tlY = (float)atof(v.c_str());
+            else if (k == "taillightoffsetz") m.tlZ = (float)atof(v.c_str());
+        } else if (sec == "offsets") {
+            if (k == "frontwheeloffsety") m.fwY = (float)atof(v.c_str());
+            else if (k == "frontwheeloffsetz") m.fwZ = (float)atof(v.c_str());
+            else if (k == "rearwheeloffsety") m.rwY = (float)atof(v.c_str());
+            else if (k == "rearwheeloffsetz") m.rwZ = (float)atof(v.c_str());
+        }
+    }
+    if (m.id < 20001 || m.id > 30000 || m.base < 400 || m.base > 611) return false;
+    if (!SafeName(m.dff) || !SafeName(m.txd) || m.dff == m.txd) return false;
+    if (!ReadFileAll(dir + "/" + m.dff, m.dffData) || !ReadFileAll(dir + "/" + m.txd, m.txdData)) {
+        logprintf(" [CVS] Model %d skipped, file not found in %s: %s / %s", id, dir.c_str(), m.dff.c_str(), m.txd.c_str());
+        return false;
+    }
+    m.dffCrc = Crc32(m.dffData);
+    m.txdCrc = Crc32(m.txdData);
+    if (!m.ifp.empty() && SafeName(m.ifp)) {
+        if (ReadFileAll(dir + "/" + m.ifp, m.ifpData)) m.ifpCrc = Crc32(m.ifpData);
+        else m.ifp.clear();
+    }
+    return true;
+}
+
+static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA("models\\*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int loaded = 0;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == '.') continue;
+        int id = atoi(fd.cFileName);
+        if (id < 20001 || id > 30000) continue;
+        Model m;
+        if (!LoadModelFromIni(id, std::string("models/") + fd.cFileName, m)) continue;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_models.count(id)) {
+            g_models[id] = std::move(m);
+            loaded++;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return loaded;
+}
+
+// CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], bodyLen)
+// returns: 0 = idle/cached, 1 = downloading, 2 = just finished
+static cell AMX_NATIVE_CALL n_CVS_GetDownloadDialog(AMX* amx, cell* p) {
+    std::string pname = GetStr(amx, p[1]);
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_progress.find(pname);
+    if (it == g_progress.end()) return 0;
+    PlayerProgress& pr = it->second;
+    if (pr.phase == 2) {
+        char cap[128];
+        snprintf(cap, sizeof cap, "CVS - Updating models.. [%d/%d] (%.2f KB/s)", pr.done, pr.total, pr.kbps);
+        std::string body = "Type\tID\tProgress\n";
+        body += pr.rows;
+        cell* capAddr = nullptr;
+        cell* bodyAddr = nullptr;
+        amx_GetAddr(amx, p[2], &capAddr);
+        amx_GetAddr(amx, p[4], &bodyAddr);
+        if (capAddr) amx_SetString(capAddr, cap, 0, 0, (size_t)p[3]);
+        if (bodyAddr) amx_SetString(bodyAddr, body.c_str(), 0, 0, (size_t)p[5]);
+        return 1;
+    }
+    if ((pr.phase == 3 || pr.phase == 4) && !pr.notifiedDone) {
+        pr.notifiedDone = true;
+        return 2;
+    }
+    return 0;
+}
+
 static const AMX_NATIVE_INFO natives[] = {
-    { "CVS_Init",          n_CVS_Init },
-    { "CVS_AddModel",      n_CVS_AddModel },
-    { "CVS_GetBase",       n_CVS_GetBase },
-    { "CVS_ModelCount",    n_CVS_ModelCount },
-    { "CVS_SetVehicle",    n_CVS_SetVehicle },
-    { "CVS_UpdateVehicle", n_CVS_UpdateVehicle },
-    { "CVS_ClearVehicle",  n_CVS_ClearVehicle },
+    { "CVS_Init",              n_CVS_Init },
+    { "CVS_AddModel",          n_CVS_AddModel },
+    { "CVS_GetBase",           n_CVS_GetBase },
+    { "CVS_ModelCount",        n_CVS_ModelCount },
+    { "CVS_SetVehicle",        n_CVS_SetVehicle },
+    { "CVS_UpdateVehicle",     n_CVS_UpdateVehicle },
+    { "CVS_ClearVehicle",      n_CVS_ClearVehicle },
+    { "CVS_SetModelAnim",      n_CVS_SetModelAnim },
+    { "CVS_LoadModels",        n_CVS_LoadModels },
+    { "CVS_GetDownloadDialog", n_CVS_GetDownloadDialog },
     { nullptr, nullptr }
 };
 

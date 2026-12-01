@@ -2,7 +2,7 @@
 
 Server-delivered custom vehicle models for SA-MP 0.3.7.
 
-Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with a custom `.dff` / `.txd` model, while the vehicle keeps the handling and physics of a standard GTA: San Andreas base vehicle. Models are served by the server itself, downloaded once by each player and cached locally.
+Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with a custom `.dff` / `.txd` model, while the vehicle keeps the handling and physics of a standard GTA: San Andreas base vehicle. A model can also ship a custom `.ifp` animation file (for example custom motorbike rider animations). Models are served by the server itself, downloaded once by each player and cached locally.
 
 ## Table of contents
 
@@ -14,6 +14,9 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 - [Building](#building)
 - [Installation](#installation)
 - [Usage](#usage)
+  - [Model folders and model.ini](#model-folders-and-modelini)
+  - [Custom animations (IFP)](#custom-animations-ifp)
+  - [Download progress dialog](#download-progress-dialog)
 - [API reference](#api-reference)
 - [Limits and assumptions](#limits-and-assumptions)
 - [Troubleshooting](#troubleshooting)
@@ -22,17 +25,21 @@ Custom Vehicle Skin lets a SA-MP server replace the appearance of a vehicle with
 
 ## Preview
 
-![Custom vehicles spawned in game](docs/preview.png)
+![Custom vehicles spawned in game](docs/preview-ifp.png)
 
-Custom models 20001 to 20004 spawned in game with `/vehmodel`. Each custom model is built on a standard GTA: San Andreas vehicle (base IDs 411, 451, 463 and 560), so it keeps the handling and physics of that vehicle.
+Custom models 20001 to 20004 spawned in game: a car on Infernus (411), a car on Turismo (451), two motorbikes on Freeway (463) and a car on Sultan (560). Each custom model is built on a standard GTA: San Andreas vehicle, so it keeps the handling and physics of that vehicle. The motorbikes use a custom `.ifp` file for the rider animations (see [Custom animations (IFP)](#custom-animations-ifp)).
+
+![A custom vehicle next to a standard Infernus](docs/preview.png)
+
+A custom model (left) spawned next to a standard Infernus (right). Both use base vehicle 411.
 
 ## Overview
 
 | Component | Output | Purpose |
 | --- | --- | --- |
-| Server plugin (`server/`) | `cvs.dll` | Registers models, validates them and serves them to clients over HTTP |
-| Client plugin (`client/`) | `vehskin.asi` | Downloads and caches models, then applies them to vehicles in game |
-| Gamemode include (`example/`) | `cvs.inc` | Pawn API used to create and track custom vehicles |
+| Server plugin (`server/`) | `cvs.dll` | Registers and validates models (including `.ifp` files and `model.ini` folders), serves them to clients over HTTP and tracks client download progress |
+| Client plugin (`client/`) | `vehskin.asi` | Downloads and caches models, applies them to vehicles in game, loads custom animations and shows a download overlay |
+| Gamemode include (`example/`) | `cvs.inc` | Pawn API used to create and track custom vehicles and to show the download dialog |
 
 Key features:
 
@@ -40,14 +47,18 @@ Key features:
 - Built-in HTTP file server that shares the same port number as the game server, so no extra port is needed.
 - Download-once caching on the client, keyed by server address and port.
 - Per-vehicle application, so custom and standard vehicles can coexist freely.
+- Custom animations: an optional `.ifp` file per model (GTA: SA `ANP3` format) replaces the rider animations of custom motorbikes.
+- Model folders: each model can live in its own `models/<id>/` folder described by a `model.ini` file, loaded in one call with `CVS_LoadModels`.
+- Per-model tuning in `model.ini`: headlight, taillight and wheel position offsets.
+- Download progress: a dialog on the server side (`CVS_GetDownloadDialog`) and an overlay on the client, plus an `OnPlayerCVSDownloadFinish` callback.
 - Pure Pawn API with a single include file, plus a ready-to-run example gamemode.
 
 ## How it works
 
-1. The gamemode registers each custom model with `CVS_AddModel`, mapping a custom ID to a base vehicle ID and a pair of files in the server `models/` folder.
-2. `CVS_Start` starts the HTTP file server on the game server's port. The server exposes a manifest at `/manifest` and the model files.
-3. When a player connects, `vehskin.asi` reads the server address and port from the SA-MP launch arguments (`-h` and `-p`), fetches the manifest and downloads only the files missing from its cache.
-4. Vehicles created with `CVS_CreateVehicle` are spawned using the base vehicle ID. The plugin keeps track of their custom model and position, and the client swaps in the custom model for those vehicles only.
+1. The gamemode registers each custom model, either with `CVS_AddModel` (custom ID, base vehicle ID and a pair of files in the server `models/` folder) or in bulk with `CVS_LoadModels`, which reads `models/<id>/model.ini` folders. An optional `.ifp` animation file is attached with `CVS_SetModelAnim` or the `IFP` key of `model.ini`.
+2. `CVS_Start` starts the HTTP file server on the game server's port. The server exposes a manifest at `/manifest`, the model files at `/files/<name>`, and receives download progress reports at `/progress`.
+3. When a player connects, `vehskin.asi` reads the server address and port from the SA-MP launch arguments (`-h` and `-p`), fetches the manifest and downloads only the files (`.dff`, `.txd` and `.ifp`) missing or changed in its cache. While it downloads, it reports its progress to the server so the gamemode can show a dialog.
+4. Vehicles created with `CVS_CreateVehicle` are spawned using the base vehicle ID. The plugin keeps track of their custom model and position, and the client swaps in the custom model for those vehicles only. If the model has an `.ifp`, the client also swaps in the custom rider animations while the player is on, or next to, that vehicle.
 
 ## Repository structure
 
@@ -63,7 +74,7 @@ CustomVehicle/
 |   |-- cvs.inc           Pawn include (copy to pawno/include)
 |   `-- example.pwn       Example gamemode with the /vehmodel command
 |-- docs/                 Images used by this README
-|-- models/               Place your .dff and .txd files here (ignored by Git)
+|-- models/               Place your .dff, .txd and .ifp files here (ignored by Git)
 |-- dist/                 Build output (ignored by Git)
 |-- build.sh              Builds the server and client plugins into dist/
 |-- .gitattributes
@@ -196,7 +207,7 @@ The PowerShell script in `client/` is kept unchanged from the original project. 
    ```
 
 3. Copy `example/cvs.inc` to `pawno/include/`.
-4. Create a `models/` folder in the server root (next to `samp-server.exe`) and place your `.dff` and `.txd` files in it.
+4. Create a `models/` folder in the server root (next to `samp-server.exe`) and place your `.dff`, `.txd` and optional `.ifp` files in it, either directly or in `models/<id>/` sub-folders (see [Model folders and model.ini](#model-folders-and-modelini)).
 5. Open the game port for TCP as well as UDP in your firewall.
 
 ### Client
@@ -205,7 +216,7 @@ The PowerShell script in `client/` is kept unchanged from the original project. 
 2. Make sure an ASI loader is installed.
 3. Connect through the SA-MP launcher. The client reads the server address and port from the launcher arguments, so connecting through unusual methods that skip them is not supported.
 
-Cached models are stored in `Documents\GTA San Andreas User Files\SAMP\cvs_cache\`, in one sub-folder per server address and port.
+Cached files (`.dff`, `.txd` and `.ifp`) are stored in `Documents\GTA San Andreas User Files\SAMP\cvs_cache\`, in one sub-folder per server address and port. A file is downloaded again only when its size or checksum differs from the server's.
 
 ## Usage
 
@@ -231,11 +242,95 @@ new vehicleid = CVS_CreateVehicle(20001, x, y, z, angle);
 CVS_DestroyVehicle(vehicleid);
 ```
 
-The file names passed to `CVS_AddModel` are resolved inside the server `models/` folder. The `.dff` and `.txd` names must be plain file names (no paths) and must differ from each other.
+The file names passed to `CVS_AddModel` are resolved inside the server `models/` folder. The `.dff`, `.txd` and `.ifp` names must be plain file names (no paths) and must differ from each other. Files are looked up by name when a client downloads them, so every file name must be unique across all models: two models cannot both use a file called `model.dff`.
+
+### Model folders and model.ini
+
+Instead of one `CVS_AddModel` call per model, put each model in its own folder named after its custom ID and call `CVS_LoadModels()` once, before `CVS_Start`:
+
+```
+models/
+|-- 20001/
+|   |-- model.ini
+|   |-- huracan.dff
+|   `-- huracan.txd
+`-- 20003/
+    |-- model.ini
+    |-- chopper.dff
+    |-- chopper.txd
+    `-- chopper.ifp
+```
+
+`model.ini`:
+
+```ini
+[Model]
+Name=Chopper
+VisualBase=463
+DFF=chopper.dff
+TXD=chopper.txd
+IFP=chopper.ifp
+
+[Lighting]
+HeadlightOffsetX=0.0
+HeadlightOffsetY=0.0
+HeadlightOffsetZ=0.0
+TaillightOffsetX=0.0
+TaillightOffsetY=0.0
+TaillightOffsetZ=0.0
+
+[Offsets]
+FrontWheelOffsetY=0.0
+FrontWheelOffsetZ=0.0
+RearWheelOffsetY=0.0
+RearWheelOffsetZ=0.0
+```
+
+| Key | Meaning |
+| --- | --- |
+| `Name` | Display name of the model (informational) |
+| `VisualBase` (or `Base`) | Base vehicle ID, 400 to 611. The vehicle keeps this vehicle's handling and physics |
+| `DFF`, `TXD` | Model and texture file names, in the same folder |
+| `IFP` | Optional animation file in the same folder. If it is missing or unreadable, the model loads without it |
+| `HeadlightOffset*`, `TaillightOffset*` | Added to the headlight and taillight positions of the base vehicle |
+| `FrontWheelOffsetY/Z`, `RearWheelOffsetY/Z` | Added to the front and rear wheel positions of the base vehicle |
+
+Lines starting with `#` or `;` are comments and every offset defaults to `0.0`. The folder name is the custom ID (20001 to 30000). A folder is skipped, and a message is written to the server log, when `model.ini` is missing, the base or file names are invalid, or the `.dff` or `.txd` is not found. A model that was already registered with `CVS_AddModel` is not replaced. `CVS_LoadModels` returns the number of models loaded.
+
+### Custom animations (IFP)
+
+A model can ship a custom `.ifp` animation file. Attach it in `model.ini` with the `IFP` key, or in Pawn after registering the model:
+
+```pawn
+CVS_AddModel(20003, 463, "chopper.dff", "chopper.txd");
+CVS_SetModelAnim(20003, "chopper.ifp");
+```
+
+Requirements and behaviour:
+
+- The file must be a GTA: San Andreas `ANP3` animation file placed in the server `models/` folder (or the model's folder). Files in another format are ignored and a message is written to the client log.
+- Animations are matched by name against the originals, so the `.ifp` should contain animations with the same names as the standard bike animations it replaces.
+- The custom animations replace the rider animations of the bike groups (`bike*` and `choppa`). They are active while the player is on a custom vehicle that has an `.ifp`, or standing within about 4 metres of one (for mounting), and the default animations are restored afterwards.
+- The `.ifp` is downloaded and cached like the `.dff` and `.txd`.
+
+### Download progress dialog
+
+While a client downloads models, the client shows an overlay in game, and `CVS_Start` keeps a timer that shows a progress dialog (`CVS_DIALOG_ID`, default `32700`) listing each file with its type (Model, Texture or Anim) and progress. When the download finishes the dialog is closed and the gamemode callback `OnPlayerCVSDownloadFinish` is called:
+
+```pawn
+forward OnPlayerCVSDownloadFinish(playerid);
+public OnPlayerCVSDownloadFinish(playerid)
+{
+    SendClientMessage(playerid, 0xFFFFFFFF, "Custom models are ready.");
+    return 1;
+}
+```
+
+The callback is optional. To use another dialog ID, define `CVS_DIALOG_ID` before including `cvs`.
 
 ### Example gamemode
 
-`example/example.pwn` registers two sample models and provides a test command:
+`example/example.pwn` registers two sample models, loads any model folders found in `models/` and provides a test command:
 
 | Command | Result |
 | --- | --- |
@@ -249,12 +344,19 @@ Compile it with `pawno` after placing `zcmd.inc` and `cvs.inc` in `pawno/include
 | Function | Description |
 | --- | --- |
 | `CVS_AddModel(customid, baseid, const dff[], const txd[])` | Registers a custom model. Returns 1 on success and 0 on failure. Call before `CVS_Start` |
-| `CVS_Start()` | Starts the HTTP file server on the game port and the position sync timer |
+| `CVS_SetModelAnim(customid, const ifp[])` | Attaches an `.ifp` animation file from `models/` to a registered model. Returns 1 on success and 0 on failure |
+| `CVS_LoadModels()` | Registers every `models/<id>/model.ini` folder. Returns the number of models loaded. Call before `CVS_Start` |
+| `CVS_Start()` | Starts the HTTP file server on the game port, the position sync timer and the download dialog |
+| `CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], bodyLen)` | Fills the dialog text of a downloading player. Returns 0 when idle, 1 while downloading and 2 when the download has just finished. Called by the include's timer, rarely needed directly |
 | `CVS_ModelCount()` | Returns the number of registered models |
 | `CVS_GetBase(customid)` | Returns the base vehicle ID of a custom model, or 0 if it is not registered |
 | `CVS_CreateVehicle(customid, x, y, z, angle, color1, color2, respawn_delay)` | Creates a vehicle with the custom model. Returns `INVALID_VEHICLE_ID` on failure |
 | `CVS_DestroyVehicle(vehicleid)` | Destroys a vehicle and clears its custom model |
 | `CVS_GetVehicleModel(vehicleid)` | Returns the custom model ID of a vehicle, or 0 for a standard vehicle |
+
+| Callback | Description |
+| --- | --- |
+| `OnPlayerCVSDownloadFinish(playerid)` | Optional. Called when a player's model download has finished |
 
 Lower-level natives (`CVS_Init`, `CVS_SetVehicle`, `CVS_UpdateVehicle`, `CVS_ClearVehicle`) are used internally by the include and rarely need to be called directly.
 
@@ -265,10 +367,12 @@ Lower-level natives (`CVS_Init`, `CVS_SetVehicle`, `CVS_UpdateVehicle`, `CVS_Cle
 | Custom model ID range | 20001 to 30000 |
 | Base vehicle ID range | 400 to 611 |
 | Vehicle ID range handled by the plugin | 1 to 2000 |
+| Animation file format | GTA: San Andreas `ANP3` `.ifp` (rider animations of bikes) |
+| File names | Plain names without paths, unique across all models |
 | Supported platform | Windows only (server and client) |
 | Supported SA-MP version | 0.3.7 (not open.mp) |
 
-A registration is rejected, and a message is written to the server log, when the ID or base is out of range, when an ID is already registered, or when either file is missing from `models/`. Custom vehicles keep the handling and physics of their base vehicle: only the appearance changes.
+A registration is rejected, and a message is written to the server log, when the ID or base is out of range, when an ID is already registered, or when the `.dff` or `.txd` is missing from `models/`. Custom vehicles keep the handling and physics of their base vehicle: only the appearance changes.
 
 ## Troubleshooting
 
@@ -276,6 +380,11 @@ A registration is rejected, and a message is written to the server log, when the
 | --- | --- |
 | Custom vehicle appears as the base model | The client plugin is not loaded. Check that `vehskin.asi` is in the GTA folder and that an ASI loader is installed |
 | `Model ... skipped, file not found in models/` in the server log | The `.dff` or `.txd` is missing, or the folder is not next to the server executable |
+| Custom animations do not play | The `.ifp` is not in `ANP3` format, or its animation names do not match the standard bike animations. Check `vehskin.log` for `ifp ... invalid or not ANP3` |
+| `Anim ... skipped, file not found in models/` in the server log | The `.ifp` passed to `CVS_SetModelAnim` is missing from `models/` |
+| `Model ... skipped, file not found in models/<id>` in the server log | The `.dff` or `.txd` named in `model.ini` is not in that model's folder |
+| `CVS_LoadModels` returns 0 | Folders must be named with the custom ID (20001 to 30000) and contain a valid `model.ini` |
+| Wrong file shown for a model | Two models use the same file name. Give every `.dff`, `.txd` and `.ifp` a unique name |
 | Models never download | TCP is blocked on the game port. Open the port for TCP in the firewall and any hosting panel |
 | Linker error about `winhttp` or `pthread` | Wrong toolchain or missing runtime. Use an i686 target with the MinGW-w64 runtime and static `winpthread`, as described under Building |
 | `$'\r': command not found` when running `build.sh` | Git converted the line endings to CRLF. Run `dos2unix build.sh`, or re-clone after running `git config --global core.autocrlf false`. The included `.gitattributes` prevents this for new clones |

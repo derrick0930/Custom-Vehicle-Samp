@@ -8,8 +8,10 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <atomic>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Addr {
@@ -26,25 +28,43 @@ namespace Addr {
     const DWORD RwStreamClose = 0x7ECE20;
     const DWORD RwStreamFindChunk = 0x7ED2D0;
     const DWORD RpClumpStreamRead = 0x74B420;
-    const DWORD RpClumpForAllAtomics = 0x749B70;
-    const DWORD RpClumpClone = 0x749F70;
-    const DWORD RpClumpAddAtomic = 0x74A490;
-    const DWORD RpClumpRemoveAtomic = 0x74A4C0;
-    const DWORD RwFrameAddChild = 0x7F0B00;
-    const DWORD RwFrameUpdateObjects = 0x7F0910;
-    const DWORD RpAtomicSetGeometry = 0x749D40;
-    const DWORD GetFrameNodeName = 0x72FB30;
-    const DWORD TxdPoolPtr = 0xC8800C;
     const DWORD ModelInfoPtrs = 0xA9B0C8;
+    const DWORD GetFrameNodeName = 0x72FB30;
+    const DWORD RwFrameUpdateObjects = 0x7F0910;
+    const DWORD LoadAnimFile = 0x4D47F0;
+    const DWORD AddAnimBlockRef = 0x4D3FB0;
+    const DWORD AnimBlocks = 0xB5D4A0;
+    const DWORD AnimAssocGroups = 0xB4EA34;
+    const DWORD AnimHierarchies = 0xB4EA40;
+    const DWORD AnimStaticAssocInit = 0x4CEC20;
+    const DWORD PlayerPedPtr = 0xB6F5F0;
     const int VehicleSize = 0xA18;
     const int OffRwObject = 0x18;
     const int OffModelIndex = 0x22;
     const int OffMatrix = 0x14;
     const int OffPlacement = 0x04;
     const int OffMatrixPos = 0x30;
-    const int OffAtomicFrame = 0x04;
-    const int OffAtomicGeometry = 0x18;
     const int EndSceneIndex = 42;
+    const DWORD ModelInfoArrayRef = 0x40CD67;
+    const DWORD RemoveRefTxdKeep = 0x731A70;
+    const DWORD VehStructPoolPtr = 0xB4E680;
+    const int ModelInfoSize = 0x308;
+    const int OffRefCount = 0x08;
+    const int OffTxdIndex = 0x0A;
+    const int OffMi2dCount = 0x0D;
+    const int OffMi2dIndex = 0x0E;
+    const int OffMiClump = 0x1C;
+    const int OffMiPlate = 0x24;
+    const int OffMiVehStruct = 0x5C;
+    const int OffMiZeroBegin = 0x60;
+    const int OffMiZeroEnd = 0x2B0;
+    const int OffMiRemap = 0x2FA;
+    const int OffMiAnimBlock = 0x304;
+    const int VtSetModelIndex = 5;
+    const int VtDeleteRw = 8;
+    const int VtSetClump = 16;
+    const int VtPreRender = 17;
+    const int VtRender = 18;
 }
 
 typedef int (__cdecl *FnFindTxdSlot)(const char*);
@@ -65,13 +85,20 @@ typedef void* (__cdecl *FnForAllAtomics)(void*, FnAtomicCB, void*);
 typedef void* (__cdecl *FnSetGeometry)(void*, void*, unsigned);
 typedef const char* (__cdecl *FnFrameName)(void*);
 typedef void* (__cdecl *FnAtomicRender)(void*);
+typedef void (__cdecl *FnLoadAnimFile)(void*, bool, const void*);
+typedef void (__cdecl *FnAddAnimBlockRef)(int);
 typedef HRESULT (__stdcall *FnEndScene)(IDirect3DDevice9*);
+typedef const char* (__cdecl *FnFrameName)(void*);
+typedef void* (__cdecl *FnFrameUpdate)(void*);
 
 struct ModelInfo {
     int id;
     int base;
-    std::string dff, txd;
-    unsigned sz1, sz2, crc1, crc2;
+    std::string dff, txd, ifp;
+    unsigned sz1, sz2, sz3, crc1, crc2, crc3;
+    float hlX = 0.0f, hlY = 0.0f, hlZ = 0.0f;
+    float tlX = 0.0f, tlY = 0.0f, tlZ = 0.0f;
+    float fwY = 0.0f, fwZ = 0.0f, rwY = 0.0f, rwZ = 0.0f;
 };
 
 struct VehEnt {
@@ -80,6 +107,7 @@ struct VehEnt {
 };
 
 struct Item {
+    std::string type;
     std::string name;
     unsigned size;
     unsigned done;
@@ -93,6 +121,7 @@ static std::vector<Item> g_items;
 static int g_phase = 0;
 static DWORD g_phaseTick = 0;
 static std::string g_host;
+static std::string g_playerName;
 static int g_port = 0;
 static std::string g_cache;
 static std::string g_logPath;
@@ -208,7 +237,45 @@ static bool CacheValid(const std::string& name, unsigned size, unsigned crc) {
     return data.size() == size && Crc32(data) == crc;
 }
 
-static bool DownloadFile(int idx, const std::string& name, unsigned size, unsigned crc) {
+static void PostProgress(int phase, float kbps) {
+    if (g_playerName.empty()) return;
+    std::vector<Item> items;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        items = g_items;
+    }
+    int finished = 0;
+    for (const auto& it : items) if (it.status >= 2) finished++;
+    char hdr[96];
+    snprintf(hdr, sizeof hdr, "%d|%d|%d|%.2f\n", phase, finished, (int)items.size(), kbps);
+    std::string body = hdr;
+    int shown = 0;
+    for (const auto& it : items) {
+        if (shown >= 20) break;
+        unsigned pct = it.size ? (unsigned)((unsigned long long)std::min(it.done, it.size) * 100 / it.size) : 0u;
+        const char* col = (it.status == 2 || it.status == 3) ? "{66DD66}" : (it.status == 4 ? "{FF5555}" : "{FFFFFF}");
+        char row[160];
+        snprintf(row, sizeof row, "%s\t%s\t%s%u%%\n", it.type.c_str(), it.name.c_str(), col, pct);
+        body += row;
+        shown++;
+    }
+    HINTERNET s = WinHttpOpen(L"CVS/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s) return;
+    WinHttpSetTimeouts(s, 1500, 1500, 2000, 2000);
+    std::wstring wh(g_host.begin(), g_host.end());
+    std::string pStr = "/progress?n=" + g_playerName;
+    std::wstring wp(pStr.begin(), pStr.end());
+    HINTERNET c = WinHttpConnect(s, wh.c_str(), (INTERNET_PORT)g_port, 0);
+    HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", wp.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
+    if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)) {
+        WinHttpReceiveResponse(r, nullptr);
+    }
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+}
+
+static bool DownloadFile(int idx, const std::string& name, unsigned size, unsigned crc, unsigned long long& totalDownloaded) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         std::string tmp = g_cache + name + ".part";
         FILE* f = fopen(tmp.c_str(), "wb");
@@ -216,8 +283,11 @@ static bool DownloadFile(int idx, const std::string& name, unsigned size, unsign
         { std::lock_guard<std::mutex> lk(g_mu); g_items[idx].status = 1; g_items[idx].done = 0; }
         bool ok = Fetch("/files/" + name, [&](const char* d, DWORD n, DWORD) {
             if (fwrite(d, 1, n, f) != n) return false;
-            std::lock_guard<std::mutex> lk(g_mu);
-            g_items[idx].done += n;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_items[idx].done += n;
+            }
+            totalDownloaded += n;
             return true;
         });
         fclose(f);
@@ -277,8 +347,8 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     std::vector<ModelInfo> models;
     for (const std::string& line : Split(manifest, '\n')) {
         std::vector<std::string> p = Split(line, '|');
-        if (p.size() == 9 && p[0] == "M") {
-            ModelInfo m;
+        if ((p.size() == 9 || p.size() == 12 || p.size() == 22) && p[0] == "M") {
+            ModelInfo m{};
             m.id = atoi(p[1].c_str());
             m.base = atoi(p[2].c_str());
             m.dff = p[3];
@@ -287,6 +357,17 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             m.sz2 = (unsigned)strtoul(p[6].c_str(), nullptr, 10);
             m.crc1 = (unsigned)strtoul(p[7].c_str(), nullptr, 10);
             m.crc2 = (unsigned)strtoul(p[8].c_str(), nullptr, 10);
+            if (p.size() >= 12 && SafeName(p[9])) {
+                m.ifp = p[9];
+                m.sz3 = (unsigned)strtoul(p[10].c_str(), nullptr, 10);
+                m.crc3 = (unsigned)strtoul(p[11].c_str(), nullptr, 10);
+            }
+            if (p.size() == 22) {
+                m.hlX = (float)atof(p[12].c_str()); m.hlY = (float)atof(p[13].c_str()); m.hlZ = (float)atof(p[14].c_str());
+                m.tlX = (float)atof(p[15].c_str()); m.tlY = (float)atof(p[16].c_str()); m.tlZ = (float)atof(p[17].c_str());
+                m.fwY = (float)atof(p[18].c_str()); m.fwZ = (float)atof(p[19].c_str());
+                m.rwY = (float)atof(p[20].c_str()); m.rwZ = (float)atof(p[21].c_str());
+            }
             if (SafeName(m.dff) && SafeName(m.txd)) models.push_back(m);
         }
     }
@@ -297,11 +378,13 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     std::vector<Job> jobs;
     bool needDownload = false;
     for (const ModelInfo& m : models) {
-        const std::string names[2] = { m.dff, m.txd };
-        const unsigned sizes[2] = { m.sz1, m.sz2 };
-        const unsigned crcs[2] = { m.crc1, m.crc2 };
-        for (int k = 0; k < 2; ++k) {
-            Item it{ names[k], sizes[k], 0, 3 };
+        const std::string types[3] = { "Model", "Texture", "Anim" };
+        const std::string names[3] = { m.dff, m.txd, m.ifp };
+        const unsigned sizes[3] = { m.sz1, m.sz2, m.sz3 };
+        const unsigned crcs[3] = { m.crc1, m.crc2, m.crc3 };
+        for (int k = 0; k < 3; ++k) {
+            if (names[k].empty()) continue;
+            Item it{ types[k], names[k], sizes[k], 0, 3 };
             if (!CacheValid(names[k], sizes[k], crcs[k])) {
                 it.status = 0;
                 needDownload = true;
@@ -313,45 +396,100 @@ static DWORD WINAPI WorkerThread(LPVOID) {
         }
     }
     { std::lock_guard<std::mutex> lk(g_mu); g_items = items; }
-    if (needDownload) SetPhase(2);
+    if (needDownload) {
+        SetPhase(2);
+        PostProgress(2, 0.0f);
+    }
 
     bool anyFail = false;
+    DWORD dlStart = GetTickCount();
+    unsigned long long dlBytes = 0;
+    std::atomic<bool> dlActive{ needDownload };
+    std::thread progThread;
+    if (needDownload) {
+        progThread = std::thread([&]() {
+            while (dlActive) {
+                Sleep(300);
+                if (!dlActive) break;
+                float sec = std::max(0.05f, (GetTickCount() - dlStart) / 1000.0f);
+                PostProgress(2, (float)(dlBytes / 1024.0) / sec);
+            }
+        });
+    }
     for (const Job& j : jobs) {
-        bool ok = DownloadFile(j.item, j.name, j.size, j.crc);
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_items[j.item].status = ok ? 2 : 4;
-        if (ok) g_items[j.item].done = g_items[j.item].size;
+        bool ok = DownloadFile(j.item, j.name, j.size, j.crc, dlBytes);
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_items[j.item].status = ok ? 2 : 4;
+            if (ok) g_items[j.item].done = g_items[j.item].size;
+        }
         if (!ok) anyFail = true;
     }
+    dlActive = false;
+    if (progThread.joinable()) progThread.join();
 
     std::vector<ModelInfo> usable;
     for (const ModelInfo& m : models) {
         if (CacheValid(m.dff, m.sz1, m.crc1) && CacheValid(m.txd, m.sz2, m.crc2)) usable.push_back(m);
     }
     { std::lock_guard<std::mutex> lk(g_mu); g_models = usable; }
-    if (needDownload) SetPhase(anyFail ? 4 : 3);
-    else SetPhase(5);
+    if (needDownload) {
+        int fin = anyFail ? 4 : 3;
+        SetPhase(fin);
+        PostProgress(fin, 0.0f);
+    } else {
+        SetPhase(5);
+    }
 
     while (true) {
         EnsureEndSceneHook();
         std::string text;
         if (FetchString("/vehicles", text)) ParseVehicles(text);
-        Sleep(15);
+        Sleep(200);
     }
     return 0;
 }
 
+static bool Readable(const void* p, size_t n) {
+    return p && !IsBadReadPtr(p, n);
+}
+
+typedef void (__thiscall *FnThisVoid)(void*);
+typedef void (__thiscall *FnThisUInt)(void*, unsigned);
+typedef void (__thiscall *FnThisPtr)(void*, void*);
+typedef void (__cdecl *FnTxdRef)(int);
+
 struct Loaded {
     bool tried = false;
     bool ok = false;
-    void* clump = nullptr;
-    void* wheelGeom = nullptr;
-    void* wheelFrontGeom = nullptr;
-    void* wheelRearGeom = nullptr;
-    std::vector<std::pair<std::string, void*>> parts;
+    char* mi = nullptr;
+    int base = 0;
+    int txdSlot = -1;
+    int ifpBlockIdx = -1;
+    DWORD retryAt = 0;
+    float fwY = 0.0f, fwZ = 0.0f, rwY = 0.0f, rwZ = 0.0f;
 };
+
+struct Bound {
+    int vid;
+    int custom;
+    void* clump;
+    unsigned char flag;
+};
+
 static std::map<int, Loaded> g_loaded;
-static std::map<char*, int> g_bound;
+static std::map<char*, Bound> g_bound;
+static std::map<char*, int> g_vehIfpBlock;
+
+static void** ModelInfoArray() {
+    static void** arr = nullptr;
+    if (!arr) {
+        void** p = Readable((void*)Addr::ModelInfoArrayRef, 4) ? *(void***)Addr::ModelInfoArrayRef : nullptr;
+        if (p && Readable(p, 4 * 612) && p[400]) arr = p;
+        else arr = (void**)Addr::ModelInfoPtrs;
+    }
+    return arr;
+}
 
 static int SanitizeRwChunks(unsigned char* data, size_t off, size_t end) {
     int count = 0;
@@ -390,24 +528,6 @@ static std::string LowerName(const char* n) {
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
     for (char& c : s) c = (char)tolower((unsigned char)c);
     return s;
-}
-
-static void* AtomicFrame(void* atomic) { return *(void**)((char*)atomic + Addr::OffAtomicFrame); }
-static void* AtomicGeometry(void* atomic) { return *(void**)((char*)atomic + Addr::OffAtomicGeometry); }
-
-static void* CollectCB(void* atomic, void* data) {
-    Loaded* lm = (Loaded*)data;
-    void* frame = AtomicFrame(atomic);
-    if (frame) {
-        std::string n = LowerName(((FnFrameName)Addr::GetFrameNodeName)(frame));
-        if (!n.empty()) {
-            lm->parts.push_back({ n, AtomicGeometry(atomic) });
-            if (n == "wheel" && !lm->wheelGeom) lm->wheelGeom = AtomicGeometry(atomic);
-            if (n == "wheel_front" && !lm->wheelFrontGeom) lm->wheelFrontGeom = AtomicGeometry(atomic);
-            if (n == "wheel_rear" && !lm->wheelRearGeom) lm->wheelRearGeom = AtomicGeometry(atomic);
-        }
-    }
-    return atomic;
 }
 
 static std::string GetTexChunkName(const unsigned char* chunk, size_t len) {
@@ -476,7 +596,7 @@ static std::string PrepareTxdPath(const std::string& txdPath, const std::string&
     }
     if (added == 0) return txdPath;
 
-    unsigned int bodySize = 12 + 4 + 12; // struct(16) + trailing ext(12)
+    unsigned int bodySize = 12 + 4 + 12;
     for (const auto& c : merged) bodySize += (unsigned int)c.size();
     std::string out;
     out.reserve(12 + bodySize);
@@ -497,274 +617,263 @@ static std::string PrepareTxdPath(const std::string& txdPath, const std::string&
     return outPath;
 }
 
+
+static bool VehStructPoolHasRoom() {
+    char* pool = *(char**)Addr::VehStructPoolPtr;
+    if (!Readable(pool, 16)) return false;
+    unsigned char* flags = *(unsigned char**)(pool + 4);
+    int size = *(int*)(pool + 8);
+    if (!flags || size <= 0 || size > 4096 || !Readable(flags, size)) return false;
+    int freeCount = 0;
+    for (int i = 0; i < size; ++i) if (flags[i] & 0x80) ++freeCount;
+    return freeCount > 4;
+}
+
+static void LoadModelIfp(const ModelInfo& m, Loaded& lm) {
+    if (m.ifp.empty()) return;
+    std::string ifpRaw;
+    if (!ReadAll(g_cache + m.ifp, ifpRaw) || ifpRaw.size() <= 36 || memcmp(ifpRaw.data(), "ANP3", 4) != 0) {
+        LogMsg("EnsureLoaded(%d): ifp %s invalid or not ANP3", m.id, m.ifp.c_str());
+        return;
+    }
+    char bname[24] = {};
+    snprintf(bname, sizeof bname, "cvs%d", m.id);
+    memcpy(&ifpRaw[8], bname, 24);
+    struct RwMem { void* start; unsigned int length; } mem{ &ifpRaw[0], (unsigned int)ifpRaw.size() };
+    void* s = ((FnStreamOpen)Addr::RwStreamOpen)(3, 1, &mem);
+    if (!s) return;
+    ((FnLoadAnimFile)Addr::LoadAnimFile)(s, false, nullptr);
+    ((FnStreamClose)Addr::RwStreamClose)(s, nullptr);
+    char* blocks = (char*)Addr::AnimBlocks;
+    int bIdx = -1;
+    for (int i = 0; i < 180; ++i) {
+        if (_stricmp(blocks + i * 32, bname) == 0) { bIdx = i; break; }
+    }
+    if (bIdx >= 0) {
+        ((FnAddAnimBlockRef)Addr::AddAnimBlockRef)(bIdx);
+        lm.ifpBlockIdx = bIdx;
+    }
+    LogMsg("EnsureLoaded(%d): loaded ifp %s as block %s (idx=%d)", m.id, m.ifp.c_str(), bname, bIdx);
+}
+
+static std::string LowerTrim(const char* n) {
+    std::string s = n ? n : "";
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+static void* FindRwFrame(void* frame, const char* target) {
+    if (!Readable(frame, 0xA4)) return nullptr;
+    if (LowerTrim(((FnFrameName)Addr::GetFrameNodeName)(frame)) == target) return frame;
+    void* ch = *(void**)((char*)frame + 0x98);
+    if (ch) { if (void* r = FindRwFrame(ch, target)) return r; }
+    void* nx = *(void**)((char*)frame + 0x9C);
+    if (nx) { if (void* r = FindRwFrame(nx, target)) return r; }
+    return nullptr;
+}
+
+static void ApplyIniOffsets(const ModelInfo& m, char* cmi) {
+    char* vStruct = *(char**)(cmi + Addr::OffMiVehStruct);
+    if (Readable(vStruct, 24)) {
+        float* hl = (float*)vStruct;
+        float* tl = (float*)(vStruct + 12);
+        hl[0] += m.hlX; hl[1] += m.hlY; hl[2] += m.hlZ;
+        tl[0] += m.tlX; tl[1] += m.tlY; tl[2] += m.tlZ;
+    }
+    if (m.fwY == 0.0f && m.fwZ == 0.0f && m.rwY == 0.0f && m.rwZ == 0.0f) return;
+    void* clump = *(void**)(cmi + Addr::OffMiClump);
+    if (!Readable(clump, 16)) return;
+    void* root = *(void**)((char*)clump + 0x04);
+    static const char* fw[3] = { "wheel_rf_dummy", "wheel_lf_dummy", "wheel_front" };
+    static const char* rw[3] = { "wheel_rb_dummy", "wheel_lb_dummy", "wheel_rear" };
+    for (int i = 0; i < 3; ++i) {
+        void* f = FindRwFrame(root, fw[i]);
+        if (f && Readable(f, 0x50)) {
+            float* p = (float*)((char*)f + 0x40);
+            p[1] += m.fwY; p[2] += m.fwZ;
+            ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(f);
+        }
+        void* r = FindRwFrame(root, rw[i]);
+        if (r && Readable(r, 0x50)) {
+            float* p = (float*)((char*)r + 0x40);
+            p[1] += m.rwY; p[2] += m.rwZ;
+            ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(r);
+        }
+    }
+}
+
 static Loaded* EnsureLoaded(const ModelInfo& m) {
     Loaded& lm = g_loaded[m.id];
     if (lm.tried) return lm.ok ? &lm : nullptr;
+    if (lm.retryAt && GetTickCount() < lm.retryAt) return nullptr;
     lm.tried = true;
+    lm.base = m.base;
+
+    char* bmi = (char*)ModelInfoArray()[m.base];
+    if (!Readable(bmi, Addr::ModelInfoSize)) {
+        LogMsg("EnsureLoaded(%d): base model info %d not readable", m.id, m.base);
+        lm.tried = false;
+        lm.retryAt = GetTickCount() + 5000;
+        return nullptr;
+    }
+    if (!VehStructPoolHasRoom()) {
+        LogMsg("EnsureLoaded(%d): vehicle structure pool is full", m.id);
+        lm.tried = false;
+        lm.retryAt = GetTickCount() + 5000;
+        return nullptr;
+    }
+
     char tn[32];
     snprintf(tn, sizeof tn, "cvs%d", m.id);
     int slot = ((FnFindTxdSlot)Addr::FindTxdSlot)(tn);
     if (slot < 0) slot = ((FnAddTxdSlot)Addr::AddTxdSlot)(tn);
     if (slot < 0) { LogMsg("EnsureLoaded(%d): AddTxdSlot failed", m.id); return nullptr; }
+
     std::string txdFile = PrepareTxdPath(g_cache + m.txd, g_cache + m.dff);
-    LogMsg("EnsureLoaded(%d): loading txd %s (slot=%d)", m.id, txdFile.c_str(), slot);
     if (!((FnLoadTxd)Addr::LoadTxd)(slot, txdFile.c_str())) {
         LogMsg("EnsureLoaded(%d): LoadTxd failed (%s)", m.id, txdFile.c_str());
         return nullptr;
     }
     ((FnIntVoid)Addr::AddRefTxd)(slot);
+
     ((FnVoid)Addr::PushCurrentTxd)();
     ((FnIntVoid)Addr::SetCurrentTxd)(slot);
-    LogMsg("EnsureLoaded(%d): loading dff %s", m.id, m.dff.c_str());
     void* clump = LoadClump(g_cache + m.dff);
     ((FnVoid)Addr::PopCurrentTxd)();
     if (!clump) {
         LogMsg("EnsureLoaded(%d): LoadClump failed (%s)", m.id, (g_cache + m.dff).c_str());
         return nullptr;
     }
-    lm.clump = clump;
-    ((FnForAllAtomics)Addr::RpClumpForAllAtomics)(clump, CollectCB, &lm);
-    lm.ok = !lm.parts.empty();
-    LogMsg("EnsureLoaded(%d): parts=%u ok=%d", m.id, (unsigned)lm.parts.size(), lm.ok ? 1 : 0);
-    return lm.ok ? &lm : nullptr;
-}
 
-struct ApplyCtx {
-    Loaded* lm;
-    std::vector<void*> atomics;
-    bool applied;
-};
+    char* cmi = (char*)calloc(1, Addr::ModelInfoSize);
+    if (!cmi) return nullptr;
+    memcpy(cmi, bmi, Addr::ModelInfoSize);
+    *(void**)(cmi + Addr::OffMiClump) = nullptr;
+    *(unsigned short*)(cmi + Addr::OffRefCount) = 0;
+    *(short*)(cmi + Addr::OffTxdIndex) = (short)slot;
+    *(unsigned char*)(cmi + Addr::OffMi2dCount) = 0;
+    *(short*)(cmi + Addr::OffMi2dIndex) = -1;
+    *(void**)(cmi + Addr::OffMiPlate) = nullptr;
+    *(void**)(cmi + Addr::OffMiVehStruct) = nullptr;
+    memset(cmi + Addr::OffMiZeroBegin, 0, Addr::OffMiZeroEnd - Addr::OffMiZeroBegin);
+    for (int i = 0; i < 4; ++i) *(short*)(cmi + Addr::OffMiRemap + i * 2) = -1;
+    *(void**)(cmi + Addr::OffMiAnimBlock) = nullptr;
 
-static bool IsWheelName(const std::string& n) {
-    return n == "wheel" || n.rfind("wheel_", 0) == 0;
-}
+    void** vt = *(void***)cmi;
+    if (!Readable(vt, 4 * 20)) { free(cmi); return nullptr; }
+    ((FnThisPtr)vt[Addr::VtSetClump])(cmi, clump);
 
-static void* HideBaseCB(void* atomic, void* data) {
-    ApplyCtx* c = (ApplyCtx*)data;
-    void* frame = AtomicFrame(atomic);
-    if (!frame) return atomic;
-    std::string n = LowerName(((FnFrameName)Addr::GetFrameNodeName)(frame));
-    if (IsWheelName(n)) {
-        if (c->lm->wheelGeom && AtomicGeometry(atomic) != c->lm->wheelGeom) {
-            ((FnSetGeometry)Addr::RpAtomicSetGeometry)(atomic, c->lm->wheelGeom, 0);
-        }
-    } else {
-        *(unsigned char*)((char*)atomic + 0x04) &= ~0x04;
-    }
-    return atomic;
-}
-
-static void* CollectAtomicCB(void* atomic, void* data) {
-    ApplyCtx* c = (ApplyCtx*)data;
-    c->atomics.push_back(atomic);
-    return atomic;
-}
-
-static void* CheckCB(void* atomic, void* data) {
-    ApplyCtx* c = (ApplyCtx*)data;
-    if (*(unsigned char*)((char*)atomic + 0x03) & 0x80) {
-        c->applied = true;
+    if (!*(void**)(cmi + Addr::OffMiClump) || !*(void**)(cmi + Addr::OffMiVehStruct)) {
+        LogMsg("EnsureLoaded(%d): SetClump did not produce a usable model", m.id);
         return nullptr;
     }
-    return atomic;
+
+    lm.mi = cmi;
+    lm.txdSlot = slot;
+    lm.fwY = m.fwY; lm.fwZ = m.fwZ;
+    lm.rwY = m.rwY; lm.rwZ = m.rwZ;
+    lm.ok = true;
+    ApplyIniOffsets(m, cmi);
+    LoadModelIfp(m, lm);
+    LogMsg("EnsureLoaded(%d): custom model info %p ready (base=%d slot=%d)", m.id, cmi, m.base, slot);
+    return &lm;
 }
 
-static bool Readable(const void* p, size_t n) {
-    return p && !IsBadReadPtr(p, n);
-}
+struct VtHook {
+    void* orig[2];
+};
+static std::map<void**, VtHook> g_vtHooks;
 
-static bool IsApplied(char* veh, Loaded* lm) {
-    (void)lm;
-    void* clump = *(void**)(veh + Addr::OffRwObject);
-    if (!Readable(clump, 16)) return false;
-    ApplyCtx c{ lm, {}, false };
-    ((FnForAllAtomics)Addr::RpClumpForAllAtomics)(clump, CheckCB, &c);
-    return c.applied;
-}
-
-static void* FindFrameByName(void* frame, const std::string& target) {
-    if (!Readable(frame, 0xA4)) return nullptr;
-    std::string n = LowerName(((FnFrameName)Addr::GetFrameNodeName)(frame));
-    if (n == target) return frame;
-    void* child = *(void**)((char*)frame + 0x98);
-    if (child) {
-        if (void* r = FindFrameByName(child, target)) return r;
+static void CallWrapped(char* self, int which) {
+    void** vt = *(void***)self;
+    auto hit = g_vtHooks.find(vt);
+    if (hit == g_vtHooks.end()) return;
+    FnThisVoid orig = (FnThisVoid)hit->second.orig[which];
+    auto bit = g_bound.find(self);
+    if (bit == g_bound.end() || *(void**)(self + Addr::OffRwObject) != bit->second.clump) {
+        orig(self);
+        return;
     }
-    void* next = *(void**)((char*)frame + 0x9C);
-    if (next) {
-        if (void* r = FindFrameByName(next, target)) return r;
+    auto lit = g_loaded.find(bit->second.custom);
+    if (lit == g_loaded.end() || !lit->second.ok) {
+        orig(self);
+        return;
     }
-    return nullptr;
-}
-
-static void GetPosRelativeToRoot(void* frame, void* root, float out[3]) {
-    out[0] = out[1] = out[2] = 0.0f;
-    void* cur = frame;
-    for (int hop = 0; hop < 8 && cur && cur != root && Readable(cur, 0x50); ++hop) {
-        float* p = (float*)((char*)cur + 0x40);
-        out[0] += p[0];
-        out[1] += p[1];
-        out[2] += p[2];
-        cur = *(void**)((char*)cur + 0x04);
-    }
-}
-
-static void SyncVehicleDummies(char* veh, void* vehFrame, void* srcFrame) {
-    static const char* wheels[6] = {
-        "wheel_rf_dummy", "wheel_lf_dummy", "wheel_rb_dummy", "wheel_lb_dummy",
-        "wheel_front", "wheel_rear"
-    };
-    for (int i = 0; i < 6; ++i) {
-        void* dst = FindFrameByName(vehFrame, wheels[i]);
-        void* src = FindFrameByName(srcFrame, wheels[i]);
-        if (dst && src && Readable(dst, 0x50) && Readable(src, 0x50)) {
-            float srcPos[3], dstParentPos[3];
-            GetPosRelativeToRoot(src, srcFrame, srcPos);
-            void* dstParent = *(void**)((char*)dst + 0x04);
-            GetPosRelativeToRoot(dstParent, vehFrame, dstParentPos);
-            float* d = (float*)((char*)dst + 0x40);
-            d[0] = srcPos[0] - dstParentPos[0];
-            d[1] = srcPos[1] - dstParentPos[1];
-            d[2] = srcPos[2] - dstParentPos[2];
-            ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(dst);
-        }
-    }
-
-    static const char* animDummies[6] = {
-        "door_lf_dummy", "door_rf_dummy", "door_lr_dummy", "door_rr_dummy", "bonnet_dummy", "boot_dummy"
-    };
-    for (int i = 0; i < 6; ++i) {
-        void* dst = FindFrameByName(vehFrame, animDummies[i]);
-        void* src = FindFrameByName(srcFrame, animDummies[i]);
-        if (dst && src && Readable(dst, 0xA4) && Readable(src, 0xA4)) {
-            memcpy((char*)dst + 0x40, (char*)src + 0x40, 12);
-            ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(dst);
-            void* ch = *(void**)((char*)src + 0x98);
-            while (ch && Readable(ch, 0xA4)) {
-                void* next = *(void**)((char*)ch + 0x9C);
-                ((FnFrameAddChild)Addr::RwFrameAddChild)(dst, ch);
-                ch = next;
-            }
-        }
-    }
-
-    int modelId = *(unsigned short*)(veh + Addr::OffModelIndex);
-    void** miPtrs = (void**)Addr::ModelInfoPtrs;
-    if (modelId >= 400 && modelId <= 611 && Readable(miPtrs[modelId], 0x60)) {
-        char* vStruct = *(char**)((char*)miPtrs[modelId] + 0x5C);
-        if (Readable(vStruct, 180)) {
-            struct { const char* name; int idx; } dmap[3] = {
-                { "headlights", 0 },
-                { "taillights", 1 },
-                { "exhaust", 6 }
-            };
-            for (int i = 0; i < 3; ++i) {
-                void* f = FindFrameByName(srcFrame, dmap[i].name);
-                if (f && Readable(f, 0x50)) {
-                    memcpy(vStruct + dmap[i].idx * 12, (char*)f + 0x40, 12);
+    void** arr = ModelInfoArray();
+    int base = lit->second.base;
+    void* saved = arr[base];
+    arr[base] = lit->second.mi;
+    orig(self);
+    arr[base] = saved;
+    if (which == 0 && (lit->second.fwY != 0.0f || lit->second.fwZ != 0.0f || lit->second.rwY != 0.0f || lit->second.rwZ != 0.0f)) {
+        void* clump = *(void**)(self + Addr::OffRwObject);
+        if (Readable(clump, 16)) {
+            void* root = *(void**)((char*)clump + 0x04);
+            static const char* fw[4] = { "wheel_rf_dummy", "wheel_lf_dummy", "wheel_front", "mudguard" };
+            static const char* rw[4] = { "wheel_rb_dummy", "wheel_lb_dummy", "wheel_rear", nullptr };
+            for (int i = 0; i < 4; ++i) {
+                if (fw[i] && (lit->second.fwY != 0.0f || lit->second.fwZ != 0.0f)) {
+                    void* f = FindRwFrame(root, fw[i]);
+                    if (f && Readable(f, 0x50)) {
+                        float* p = (float*)((char*)f + 0x40);
+                        p[1] += lit->second.fwY;
+                        p[2] += lit->second.fwZ;
+                        ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(f);
+                    }
+                }
+                if (rw[i] && (lit->second.rwY != 0.0f || lit->second.rwZ != 0.0f)) {
+                    void* r = FindRwFrame(root, rw[i]);
+                    if (r && Readable(r, 0x50)) {
+                        float* p = (float*)((char*)r + 0x40);
+                        p[1] += lit->second.rwY;
+                        p[2] += lit->second.rwZ;
+                        ((FnFrameUpdate)Addr::RwFrameUpdateObjects)(r);
+                    }
                 }
             }
         }
     }
 }
 
-static bool IsDamName(const std::string& n) {
-    return n.size() > 4 && n.compare(n.size() - 4, 4, "_dam") == 0;
+static void __fastcall HookPreRender(char* self, void*) { CallWrapped(self, 0); }
+static void __fastcall HookRender(char* self, void*) { CallWrapped(self, 1); }
+
+static void EnsureVtHook(void** vt) {
+    if (g_vtHooks.count(vt)) return;
+    if (!Readable(vt, 4 * 24)) return;
+    VtHook h{ { vt[Addr::VtPreRender], vt[Addr::VtRender] } };
+    DWORD old;
+    if (!VirtualProtect(&vt[Addr::VtPreRender], 8, PAGE_READWRITE, &old)) return;
+    vt[Addr::VtPreRender] = (void*)HookPreRender;
+    vt[Addr::VtRender] = (void*)HookRender;
+    VirtualProtect(&vt[Addr::VtPreRender], 8, old, &old);
+    g_vtHooks[vt] = h;
+    LogMsg("Hooked vehicle vtable %p (PreRender=%p Render=%p)", vt, h.orig[0], h.orig[1]);
 }
 
-static FnAtomicRender g_origAtomicRender = nullptr;
+static bool RebuildVehicle(char* veh, int base, Loaded* lm) {
+    void** vt = *(void***)veh;
+    if (!Readable(vt, 4 * 24)) return false;
+    if (lm && !*(void**)(veh + Addr::OffRwObject)) return false;
+    if (lm) EnsureVtHook(vt);
 
-static void* __cdecl DoubleSidedAtomicRenderCB(void* atomic) {
-    IDirect3DDevice9* dev = *(IDirect3DDevice9**)Addr::DevicePtr;
-    DWORD prevCull = D3DCULL_CCW;
-    if (dev) {
-        dev->GetRenderState(D3DRS_CULLMODE, &prevCull);
-        dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    void** arr = ModelInfoArray();
+    char* orig = (char*)arr[base];
+    ((FnThisVoid)vt[Addr::VtDeleteRw])(veh);
+    if (lm) arr[base] = lm->mi;
+    ((FnThisUInt)vt[Addr::VtSetModelIndex])(veh, (unsigned)base);
+    arr[base] = orig;
+
+    bool built = *(void**)(veh + Addr::OffRwObject) != nullptr;
+    if (built && lm) {
+        unsigned short* cref = (unsigned short*)(lm->mi + Addr::OffRefCount);
+        if (*cref) --*cref;
+        *(unsigned short*)(orig + Addr::OffRefCount) += 1;
+        ((FnTxdRef)Addr::AddRefTxd)(*(short*)(orig + Addr::OffTxdIndex));
+        ((FnTxdRef)Addr::RemoveRefTxdKeep)(lm->txdSlot);
     }
-    void* res = g_origAtomicRender ? g_origAtomicRender(atomic) : atomic;
-    if (dev) dev->SetRenderState(D3DRS_CULLMODE, prevCull);
-    return res;
-}
-
-static bool ApplyTo(char* veh, Loaded* lm) {
-    void* vehClump = *(void**)(veh + Addr::OffRwObject);
-    if (!Readable(vehClump, 16) || !lm->clump) return false;
-    void* vehFrame = *(void**)((char*)vehClump + 0x04);
-    if (!Readable(vehFrame, 16)) return false;
-
-    void* cloned = ((FnClumpClone)Addr::RpClumpClone)(lm->clump);
-    if (!cloned) return false;
-    void* clonedFrame = *(void**)((char*)cloned + 0x04);
-    if (!clonedFrame) return false;
-
-    SyncVehicleDummies(veh, vehFrame, clonedFrame);
-
-    ApplyCtx baseCtx{ lm, {}, false };
-    ((FnForAllAtomics)Addr::RpClumpForAllAtomics)(vehClump, CollectAtomicCB, &baseCtx);
-    for (void* a : baseCtx.atomics) {
-        void* f = AtomicFrame(a);
-        std::string n = f ? LowerName(((FnFrameName)Addr::GetFrameNodeName)(f)) : "";
-        if (IsWheelName(n)) {
-            void* wg = lm->wheelGeom;
-            if (n == "wheel_front" && lm->wheelFrontGeom) wg = lm->wheelFrontGeom;
-            else if (n == "wheel_rear" && lm->wheelRearGeom) wg = lm->wheelRearGeom;
-            if (wg && AtomicGeometry(a) != wg) {
-                ((FnSetGeometry)Addr::RpAtomicSetGeometry)(a, wg, 0);
-            }
-        } else {
-            *(unsigned char*)((char*)a + 0x04) &= ~0x04;
-            ((FnClumpAtomic)Addr::RpClumpRemoveAtomic)(vehClump, a);
-        }
-    }
-
-    ApplyCtx cloneCtx{ lm, {}, false };
-    ((FnForAllAtomics)Addr::RpClumpForAllAtomics)(cloned, CollectAtomicCB, &cloneCtx);
-
-    auto isGlass = [](const std::string& n) {
-        return n.find("windscreen") != std::string::npos || n.find("glass") != std::string::npos ||
-               n.rfind("door_", 0) == 0 || n.rfind("boot", 0) == 0;
-    };
-    auto isInterior = [](const std::string& n) {
-        return n.find("interior") != std::string::npos || n.find("banco") != std::string::npos ||
-               n.find("seat") != std::string::npos || n.find("dash") != std::string::npos ||
-               n.find("engine") != std::string::npos;
-    };
-
-    int added = 0;
-    std::vector<void*> bodyAtomics, interiorAtomics;
-    for (void* a : cloneCtx.atomics) {
-        void* f = AtomicFrame(a);
-        std::string n = f ? LowerName(((FnFrameName)Addr::GetFrameNodeName)(f)) : "";
-        ((FnClumpAtomic)Addr::RpClumpRemoveAtomic)(cloned, a);
-        if (IsWheelName(n) || IsDamName(n) || n == "chassis_vlo") {
-            *(unsigned char*)((char*)a + 0x04) &= ~0x04;
-            continue;
-        }
-        *(unsigned char*)((char*)a + 0x03) |= 0x80;
-        FnAtomicRender curCB = *(FnAtomicRender*)((char*)a + 0x48);
-        if (curCB && curCB != DoubleSidedAtomicRenderCB) {
-            if (!g_origAtomicRender) g_origAtomicRender = curCB;
-            *(FnAtomicRender*)((char*)a + 0x48) = DoubleSidedAtomicRenderCB;
-        }
-        if (isGlass(n)) {
-            ((FnClumpAtomic)Addr::RpClumpAddAtomic)(vehClump, a);
-            added++;
-        } else if (isInterior(n)) {
-            interiorAtomics.push_back(a);
-        } else {
-            bodyAtomics.push_back(a);
-        }
-    }
-    for (void* a : bodyAtomics) {
-        ((FnClumpAtomic)Addr::RpClumpAddAtomic)(vehClump, a);
-        added++;
-    }
-    for (void* a : interiorAtomics) {
-        ((FnClumpAtomic)Addr::RpClumpAddAtomic)(vehClump, a);
-        added++;
-    }
-    ((FnFrameAddChild)Addr::RwFrameAddChild)(vehFrame, clonedFrame);
-    return added > 0;
+    return built;
 }
 
 static bool VehPos(char* v, float* out) {
@@ -785,7 +894,7 @@ static void ProcessVehicles() {
     std::vector<VehEnt> vehs;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_models.empty() || g_veh.empty()) return;
+        if (g_models.empty()) return;
         models = g_models;
         vehs = g_veh;
     }
@@ -799,17 +908,18 @@ static void ProcessVehicles() {
     for (auto it = g_bound.begin(); it != g_bound.end();) {
         char* v = it->first;
         int idx = (int)((v - objs) / Addr::VehicleSize);
-        bool keep = idx >= 0 && idx < size && !(flags[idx] & 0x80);
-        if (keep) {
-            const VehEnt* ve = nullptr;
-            for (const VehEnt& e : vehs) if (e.vid == it->second) { ve = &e; break; }
-            const ModelInfo* mi = nullptr;
-            if (ve) for (const ModelInfo& m : models) if (m.id == ve->custom) { mi = &m; break; }
-            auto lit = g_loaded.find(mi ? mi->id : 0);
-            keep = mi && lit != g_loaded.end() && lit->second.ok && IsApplied(v, &lit->second);
+        bool keep = idx >= 0 && idx < size && !(flags[idx] & 0x80) && flags[idx] == it->second.flag &&
+                    *(void**)(v + Addr::OffRwObject) == it->second.clump;
+        if (keep) ++it;
+        else {
+            g_vehIfpBlock.erase(v);
+            it = g_bound.erase(it);
         }
-        if (keep) ++it; else it = g_bound.erase(it);
     }
+    if (vehs.empty()) return;
+
+    std::map<int, bool> boundVid;
+    for (auto& b : g_bound) boundVid[b.second.vid] = true;
 
     std::vector<Cand> cands;
     for (int i = 0; i < size; ++i) {
@@ -820,24 +930,20 @@ static void ProcessVehicles() {
         float p[3];
         if (!VehPos(v, p)) continue;
         for (const VehEnt& e : vehs) {
+            if (boundVid.count(e.vid)) continue;
             const ModelInfo* mi = nullptr;
             for (const ModelInfo& m : models) if (m.id == e.custom) { mi = &m; break; }
             if (!mi || mi->base != model) continue;
             if (e.x == 0.0f && e.y == 0.0f && e.z == 0.0f) continue;
-            bool taken = false;
-            for (auto& b : g_bound) if (b.second == e.vid) { taken = true; break; }
-            if (taken) continue;
             float dx = p[0] - e.x, dy = p[1] - e.y, dz = p[2] - e.z;
             float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 <= 30.0f * 30.0f) cands.push_back({ d2, v, e.vid });
         }
     }
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d2 < b.d2; });
+
     for (const Cand& c : cands) {
-        if (g_bound.count(c.veh)) continue;
-        bool taken = false;
-        for (auto& b : g_bound) if (b.second == c.vid) { taken = true; break; }
-        if (taken) continue;
+        if (g_bound.count(c.veh) || boundVid.count(c.vid)) continue;
         const VehEnt* ve = nullptr;
         for (const VehEnt& e : vehs) if (e.vid == c.vid) { ve = &e; break; }
         if (!ve) continue;
@@ -846,12 +952,20 @@ static void ProcessVehicles() {
         if (!mi) continue;
         Loaded* lm = EnsureLoaded(*mi);
         if (!lm) continue;
-        bool already = IsApplied(c.veh, lm);
-        bool ok = already || ApplyTo(c.veh, lm);
-        if (ok) g_bound[c.veh] = c.vid;
-        if (!already) LogMsg("Apply model=%d to veh=%p (vid=%d): ok=%d", mi->id, c.veh, c.vid, ok ? 1 : 0);
+        bool ok = RebuildVehicle(c.veh, mi->base, lm);
+        LogMsg("Apply model=%d to veh=%p (vid=%d): ok=%d", mi->id, c.veh, c.vid, ok ? 1 : 0);
+        if (!ok) {
+            RebuildVehicle(c.veh, mi->base, nullptr);
+            g_loaded[mi->id].ok = false;
+            continue;
+        }
+        int idx = (int)((c.veh - objs) / Addr::VehicleSize);
+        g_bound[c.veh] = { c.vid, mi->id, *(void**)(c.veh + Addr::OffRwObject), flags[idx] };
+        boundVid[c.vid] = true;
+        if (lm->ifpBlockIdx >= 0) g_vehIfpBlock[c.veh] = lm->ifpBlockIdx;
     }
 }
+
 
 static const char GL_CH[] = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:%.-_/()[],+=|?!#";
 static const unsigned char GL[][5] = {
@@ -1048,6 +1162,101 @@ static void DrawOverlay(IDirect3DDevice9* dev) {
     sb->Release();
 }
 
+struct SavedStaticAssoc {
+    unsigned short numNodes;
+    void* seqArray;
+    void* hier;
+};
+static std::map<char*, SavedStaticAssoc> g_savedAssoc;
+static std::map<std::pair<char*, int>, SavedStaticAssoc> g_ifpAssocCache;
+static int g_activeIfpBlock = -1;
+
+typedef void (__thiscall *FnStaticAssocInit)(void*, void*, void*);
+
+static void UpdateVehicleAnimGroup() {
+    int wantBlock = -1;
+    char* ped = *(char**)Addr::PlayerPedPtr;
+    void* pedClump = (ped && Readable(ped, 0x600)) ? *(void**)(ped + Addr::OffRwObject) : nullptr;
+    if (ped && pedClump) {
+        char* veh = *(char**)(ped + 0x58C);
+        if (veh && g_bound.count(veh)) {
+            auto it = g_vehIfpBlock.find(veh);
+            if (it != g_vehIfpBlock.end() && it->second >= 0) wantBlock = it->second;
+        } else {
+            float pp[3];
+            if (VehPos(ped, pp)) {
+                float bestD2 = 16.0f;
+                for (auto& kv : g_vehIfpBlock) {
+                    if (kv.second < 0 || !g_bound.count(kv.first)) continue;
+                    float vp[3];
+                    if (!VehPos(kv.first, vp)) continue;
+                    float dx = vp[0] - pp[0], dy = vp[1] - pp[1], dz = vp[2] - pp[2];
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < bestD2) { bestD2 = d2; wantBlock = kv.second; }
+                }
+            }
+        }
+    }
+    if (wantBlock == g_activeIfpBlock) return;
+
+    for (auto& kv : g_savedAssoc) {
+        char* a = kv.first;
+        *(unsigned short*)(a + 0x04) = kv.second.numNodes;
+        *(void**)(a + 0x0C) = kv.second.seqArray;
+        *(void**)(a + 0x10) = kv.second.hier;
+    }
+    g_savedAssoc.clear();
+    g_activeIfpBlock = wantBlock;
+    if (wantBlock < 0 || !pedClump) {
+        LogMsg("UpdateVehicleAnimGroup: restored default anims");
+        return;
+    }
+
+    char** groupsPtr = (char**)Addr::AnimAssocGroups;
+    if (!groupsPtr || !*groupsPtr) return;
+    char* cBlk = (char*)Addr::AnimBlocks + wantBlock * 32;
+    int start = *(int*)(cBlk + 0x14);
+    int cnt = *(int*)(cBlk + 0x18);
+    char* anims = (char*)Addr::AnimHierarchies;
+
+    int swapped = 0;
+    for (int g = 0; g < 120; ++g) {
+        char* grp = *groupsPtr + g * 20;
+        if (!Readable(grp, 20)) break;
+        char* blk = *(char**)grp;
+        if (!blk || !Readable(blk, 16)) continue;
+        if (_strnicmp(blk, "bike", 4) != 0 && _stricmp(blk, "choppa") != 0) continue;
+        int numAssocs = *(int*)(grp + 0x08);
+        char* assocs = *(char**)(grp + 0x04);
+        if (!assocs || numAssocs <= 0 || numAssocs > 100) continue;
+        for (int k = 0; k < numAssocs; ++k) {
+            char* a = assocs + k * 20;
+            void* origHier = *(void**)(a + 0x10);
+            if (!origHier || !Readable(origHier, 4)) continue;
+            unsigned int hash = *(unsigned int*)origHier;
+            for (int i = 0; i < cnt; ++i) {
+                char* h = anims + (start + i) * 24;
+                if (*(unsigned int*)h == hash && *(void**)(h + 0x04) != nullptr && *(unsigned short*)(h + 0x08) > 0) {
+                    g_savedAssoc[a] = { *(unsigned short*)(a + 0x04), *(void**)(a + 0x0C), origHier };
+                    auto key = std::make_pair(a, wantBlock);
+                    auto cit = g_ifpAssocCache.find(key);
+                    if (cit != g_ifpAssocCache.end()) {
+                        *(unsigned short*)(a + 0x04) = cit->second.numNodes;
+                        *(void**)(a + 0x0C) = cit->second.seqArray;
+                        *(void**)(a + 0x10) = cit->second.hier;
+                    } else {
+                        ((FnStaticAssocInit)Addr::AnimStaticAssocInit)(a, pedClump, h);
+                        g_ifpAssocCache[key] = { *(unsigned short*)(a + 0x04), *(void**)(a + 0x0C), *(void**)(a + 0x10) };
+                    }
+                    swapped++;
+                    break;
+                }
+            }
+        }
+    }
+    LogMsg("UpdateVehicleAnimGroup: active block=%d swapped=%d", wantBlock, swapped);
+}
+
 static HRESULT __stdcall HookEndScene(IDirect3DDevice9* dev) {
     static bool firstCall = true;
     if (firstCall) {
@@ -1056,20 +1265,12 @@ static HRESULT __stdcall HookEndScene(IDirect3DDevice9* dev) {
     }
     static DWORD lastProc = 0;
     if (dev == *(IDirect3DDevice9**)Addr::DevicePtr) {
-        std::vector<ModelInfo> preload;
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            if (g_phase >= 3) preload = g_models;
-        }
-        for (const ModelInfo& m : preload) {
-            if (!g_loaded[m.id].tried) { EnsureLoaded(m); break; }
-        }
         DWORD now = GetTickCount();
         if (now - lastProc >= 30) {
             lastProc = now;
             ProcessVehicles();
+            UpdateVehicleAnimGroup();
         }
-        DrawOverlay(dev);
     }
     return g_origEndScene(dev);
 }
@@ -1101,6 +1302,7 @@ static bool ParseCmdLine() {
     for (size_t i = 0; i + 1 < tok.size(); ++i) {
         if (tok[i] == "-h") g_host = tok[i + 1];
         else if (tok[i] == "-p") g_port = atoi(tok[i + 1].c_str());
+        else if (tok[i] == "-n") g_playerName = tok[i + 1];
     }
     return !g_host.empty() && g_port > 0 && g_port < 65536;
 }

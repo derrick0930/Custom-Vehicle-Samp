@@ -10,8 +10,14 @@ native CVS_ModelCount();
 native CVS_SetVehicle(vehicleid, customid);
 native CVS_UpdateVehicle(vehicleid, Float:x, Float:y, Float:z);
 native CVS_ClearVehicle(vehicleid);
+native CVS_SetModelAnim(customid, const ifp[]);
+native CVS_LoadModels();
+native CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], bodyLen);
 
 #define CVS_SYNC_INTERVAL 300
+#if !defined CVS_DIALOG_ID
+    #define CVS_DIALOG_ID 32700
+#endif
 
 static gCVS_VehModel[MAX_VEHICLES + 1];
 static gCVS_Timer = -1;
@@ -25,6 +31,23 @@ public CVS_SyncTimer()
         if (gCVS_VehModel[v] == 0) continue;
         GetVehiclePos(v, x, y, z);
         CVS_UpdateVehicle(v, x, y, z);
+    }
+
+    static name[MAX_PLAYER_NAME], cap[128], body[2048];
+    for (new p = 0, mp = GetPlayerPoolSize(); p <= mp; p++)
+    {
+        if (!IsPlayerConnected(p) || IsPlayerNPC(p)) continue;
+        GetPlayerName(p, name, sizeof(name));
+        new st = CVS_GetDownloadDialog(name, cap, sizeof(cap), body, sizeof(body));
+        if (st == 1)
+        {
+            ShowPlayerDialog(p, CVS_DIALOG_ID, DIALOG_STYLE_TABLIST_HEADERS, cap, body, "", "");
+        }
+        else if (st == 2)
+        {
+            ShowPlayerDialog(p, -1, DIALOG_STYLE_MSGBOX, "", "", "", "");
+            CallLocalFunction("OnPlayerCVSDownloadFinish", "i", p);
+        }
     }
     return 1;
 }

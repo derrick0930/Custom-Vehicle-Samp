@@ -16,9 +16,20 @@ public OnGameModeInit()
 
     CVS_AddModel(20001, 411, "infernus_red.dff", "infernus_red.txd");
     CVS_AddModel(20002, 451, "turismo_gold.dff", "turismo_gold.txd");
+
+    // Optional: also load every models/<id>/model.ini folder (supports IFP, light and wheel offsets)
+    CVS_LoadModels();
+
     CVS_Start();
 
     printf("[CVS] %d custom model terdaftar", CVS_ModelCount());
+    return 1;
+}
+
+forward OnPlayerCVSDownloadFinish(playerid);
+public OnPlayerCVSDownloadFinish(playerid)
+{
+    SendClientMessage(playerid, 0xFFFFFFFF, "Custom model selesai diunduh.");
     return 1;
 }
 
