@@ -14,39 +14,40 @@ public OnGameModeInit()
     SetGameModeText("CVS Example");
     AddPlayerClass(0, 1958.3783, 1343.1572, 15.3746, 270.1425, 0, 0, 0, 0, 0, 0);
 
+    CVS_LoadModels();
     CVS_AddModel(20001, 411, "infernus_red.dff", "infernus_red.txd");
     CVS_AddModel(20002, 451, "turismo_gold.dff", "turismo_gold.txd");
-
-    // Optional: also load every models/<id>/model.ini folder (supports IFP, light and wheel offsets)
-    CVS_LoadModels();
-
     CVS_Start();
 
     printf("[CVS] %d custom model terdaftar", CVS_ModelCount());
     return 1;
 }
 
-forward OnPlayerCVSDownloadFinish(playerid);
-public OnPlayerCVSDownloadFinish(playerid)
-{
-    SendClientMessage(playerid, 0xFFFFFFFF, "Custom model selesai diunduh.");
-    return 1;
-}
-
 public OnPlayerConnect(playerid)
 {
+    if (IsPlayerNPC(playerid)) return 1;
+
+    CVS_StartPlayerDownload(playerid);
     gPlayerVeh[playerid] = INVALID_VEHICLE_ID;
-    SendClientMessage(playerid, 0xFFFFFFFF, "Gunakan /vehmodel [id], contoh /vehmodel 411 atau /vehmodel 20001");
+    SendClientMessage(playerid, 0xFFFFFFFF, "Gunakan /vehmodel [id], atau tekan tombol F3 untuk melihat daftar model.");
     return 1;
 }
 
 public OnPlayerDisconnect(playerid, reason)
 {
+    CVS_ClearPlayerDownload(playerid);
     if (gPlayerVeh[playerid] != INVALID_VEHICLE_ID)
     {
         CVS_DestroyVehicle(gPlayerVeh[playerid]);
         gPlayerVeh[playerid] = INVALID_VEHICLE_ID;
     }
+    return 1;
+}
+
+forward OnPlayerCVSDownloadFinish(playerid);
+public OnPlayerCVSDownloadFinish(playerid)
+{
+    SendClientMessage(playerid, 0x66DD66FF, "[CVS] Semua model custom siap digunakan.");
     return 1;
 }
 

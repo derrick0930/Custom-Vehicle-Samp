@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <d3d9.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -116,10 +117,54 @@ struct Item {
 
 static std::mutex g_mu;
 static std::vector<ModelInfo> g_models;
+static std::vector<ModelInfo> g_allModels;
 static std::vector<VehEnt> g_veh;
 static std::vector<Item> g_items;
 static int g_phase = 0;
 static DWORD g_phaseTick = 0;
+static float g_kbps = 0.0f;
+static std::atomic<bool> g_showModelsPanel{ false };
+static int g_modelsScroll = 0;
+static int g_lastPanelSeq = 0;
+static bool g_modelsDirty = true;
+static int g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;
+static bool g_closeHover = false;
+static WNDPROC g_origWndProc = nullptr;
+static HWND g_gameHwnd = nullptr;
+static bool g_mouseUnlocked = false;
+static unsigned char g_origMouseCall[5] = {};
+static unsigned char g_origSetPos = 0;
+
+static void SetMouseUnlocked(bool unlock) {
+    if (unlock == g_mouseUnlocked) return;
+    DWORD old;
+    void* addr = (void*)0x541DF5;
+    void* posAddr = (void*)0x6194A0;
+    if (IsBadReadPtr(addr, 5) || IsBadReadPtr(posAddr, 1)) return;
+    if (unlock) {
+        memcpy(g_origMouseCall, addr, 5);
+        g_origSetPos = *(unsigned char*)posAddr;
+        if (VirtualProtect(addr, 5, PAGE_EXECUTE_READWRITE, &old)) {
+            memset(addr, 0x90, 5);
+            VirtualProtect(addr, 5, old, &old);
+        }
+        if (VirtualProtect(posAddr, 1, PAGE_EXECUTE_READWRITE, &old)) {
+            *(unsigned char*)posAddr = 0xC3;
+            VirtualProtect(posAddr, 1, old, &old);
+        }
+        g_mouseUnlocked = true;
+    } else {
+        if (VirtualProtect(addr, 5, PAGE_EXECUTE_READWRITE, &old)) {
+            memcpy(addr, g_origMouseCall, 5);
+            VirtualProtect(addr, 5, old, &old);
+        }
+        if (VirtualProtect(posAddr, 1, PAGE_EXECUTE_READWRITE, &old)) {
+            *(unsigned char*)posAddr = g_origSetPos;
+            VirtualProtect(posAddr, 1, old, &old);
+        }
+        g_mouseUnlocked = false;
+    }
+}
 static std::string g_host;
 static std::string g_playerName;
 static int g_port = 0;
@@ -231,14 +276,44 @@ static bool FetchString(const std::string& path, std::string& out) {
     return Fetch(path, [&](const char* d, DWORD n, DWORD) { out.append(d, n); return true; });
 }
 
-static bool CacheValid(const std::string& name, unsigned size, unsigned crc) {
-    std::string data;
-    if (!ReadAll(g_cache + name, data)) return false;
-    return data.size() == size && Crc32(data) == crc;
+static void WriteCacheMeta(const std::string& name, unsigned size, unsigned crc) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExA((g_cache + name).c_str(), GetFileExInfoStandard, &fa)) return;
+    if (fa.nFileSizeHigh != 0 || fa.nFileSizeLow != size) return;
+    FILE* f = fopen((g_cache + name + ".meta").c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "%u|%u|%lu|%lu\n", size, crc, fa.ftLastWriteTime.dwLowDateTime, fa.ftLastWriteTime.dwHighDateTime);
+    fclose(f);
 }
 
-static void PostProgress(int phase, float kbps) {
-    if (g_playerName.empty()) return;
+static bool CacheValid(const std::string& name, unsigned size, unsigned crc, bool useMeta = true) {
+    std::string full = g_cache + name;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExA(full.c_str(), GetFileExInfoStandard, &fa)) return false;
+    if (fa.nFileSizeHigh != 0 || fa.nFileSizeLow != size) return false;
+    if (useMeta) {
+        FILE* mf = fopen((full + ".meta").c_str(), "rb");
+        if (mf) {
+            char line[96]{};
+            size_t r = fread(line, 1, sizeof line - 1, mf);
+            fclose(mf);
+            unsigned ms = 0, mc = 0;
+            unsigned long ml = 0, mh = 0;
+            if (r > 0 && sscanf(line, "%u|%u|%lu|%lu", &ms, &mc, &ml, &mh) == 4 &&
+                ms == size && mc == crc && ml == fa.ftLastWriteTime.dwLowDateTime && mh == fa.ftLastWriteTime.dwHighDateTime) {
+                return true;
+            }
+        }
+    }
+    std::string data;
+    if (!ReadAll(full, data)) return false;
+    if (data.size() != size || Crc32(data) != crc) return false;
+    if (useMeta) WriteCacheMeta(name, size, crc);
+    return true;
+}
+
+static bool PostProgress(int phase, float kbps) {
+    if (g_playerName.empty()) return true;
     std::vector<Item> items;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -249,30 +324,43 @@ static void PostProgress(int phase, float kbps) {
     char hdr[96];
     snprintf(hdr, sizeof hdr, "%d|%d|%d|%.2f\n", phase, finished, (int)items.size(), kbps);
     std::string body = hdr;
-    int shown = 0;
-    for (const auto& it : items) {
-        if (shown >= 20) break;
-        unsigned pct = it.size ? (unsigned)((unsigned long long)std::min(it.done, it.size) * 100 / it.size) : 0u;
-        const char* col = (it.status == 2 || it.status == 3) ? "{66DD66}" : (it.status == 4 ? "{FF5555}" : "{FFFFFF}");
-        char row[160];
-        snprintf(row, sizeof row, "%s\t%s\t%s%u%%\n", it.type.c_str(), it.name.c_str(), col, pct);
-        body += row;
-        shown++;
+    if (phase == 2) {
+        int shown = 0;
+        for (const auto& it : items) {
+            if (shown >= 20) break;
+            unsigned pct = it.size ? (unsigned)((unsigned long long)std::min(it.done, it.size) * 100 / it.size) : 0u;
+            const char* col = (it.status == 2 || it.status == 3) ? "{66DD66}" : (it.status == 4 ? "{FF5555}" : "{FFFFFF}");
+            char row[160];
+            snprintf(row, sizeof row, "%s\t%s\t%s%u%%\n", it.type.c_str(), it.name.c_str(), col, pct);
+            body += row;
+            shown++;
+        }
     }
-    HINTERNET s = WinHttpOpen(L"CVS/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!s) return;
-    WinHttpSetTimeouts(s, 1500, 1500, 2000, 2000);
-    std::wstring wh(g_host.begin(), g_host.end());
-    std::string pStr = "/progress?n=" + g_playerName;
-    std::wstring wp(pStr.begin(), pStr.end());
-    HINTERNET c = WinHttpConnect(s, wh.c_str(), (INTERNET_PORT)g_port, 0);
-    HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", wp.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
-    if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0)) {
-        WinHttpReceiveResponse(r, nullptr);
+    int maxTries = (phase == 2) ? 1 : 5;
+    for (int attempt = 0; attempt < maxTries; ++attempt) {
+        HINTERNET s = WinHttpOpen(L"CVS/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!s) continue;
+        WinHttpSetTimeouts(s, 3000, 3000, 5000, 5000);
+        std::wstring wh(g_host.begin(), g_host.end());
+        std::string pStr = "/progress?n=" + g_playerName + "&phase=" + std::to_string(phase);
+        std::wstring wp(pStr.begin(), pStr.end());
+        HINTERNET c = WinHttpConnect(s, wh.c_str(), (INTERNET_PORT)g_port, 0);
+        HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", wp.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0) : nullptr;
+        bool ok = false;
+        if (r && WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body.data(), (DWORD)body.size(), (DWORD)body.size(), 0) &&
+            WinHttpReceiveResponse(r, nullptr)) {
+            ok = true;
+            if (phase != 2) LogMsg("PostProgress(phase=%d, name=%s) sent", phase, g_playerName.c_str());
+        } else if (phase != 2) {
+            LogMsg("PostProgress(phase=%d, name=%s) FAILED attempt=%d err=%lu", phase, g_playerName.c_str(), attempt + 1, GetLastError());
+        }
+        if (r) WinHttpCloseHandle(r);
+        if (c) WinHttpCloseHandle(c);
+        WinHttpCloseHandle(s);
+        if (ok) return true;
+        if (attempt + 1 < maxTries) Sleep(200);
     }
-    if (r) WinHttpCloseHandle(r);
-    if (c) WinHttpCloseHandle(c);
-    WinHttpCloseHandle(s);
+    return false;
 }
 
 static bool DownloadFile(int idx, const std::string& name, unsigned size, unsigned crc, unsigned long long& totalDownloaded) {
@@ -291,9 +379,10 @@ static bool DownloadFile(int idx, const std::string& name, unsigned size, unsign
             return true;
         });
         fclose(f);
-        if (ok && CacheValid(name + ".part", size, crc)) {
+        if (ok && CacheValid(name + ".part", size, crc, false)) {
             DeleteFileA((g_cache + name).c_str());
             MoveFileA(tmp.c_str(), (g_cache + name).c_str());
+            WriteCacheMeta(name, size, crc);
             return true;
         }
         DeleteFileA(tmp.c_str());
@@ -314,6 +403,13 @@ static void ParseVehicles(const std::string& text) {
             v.y = (float)atof(p[4].c_str());
             v.z = (float)atof(p[5].c_str());
             list.push_back(v);
+        } else if (p.size() == 2 && p[0] == "T") {
+            int seq = atoi(p[1].c_str());
+            if (seq != g_lastPanelSeq) {
+                g_lastPanelSeq = seq;
+                g_showModelsPanel = !g_showModelsPanel;
+                g_modelsDirty = true;
+            }
         }
     }
     std::lock_guard<std::mutex> lk(g_mu);
@@ -329,6 +425,16 @@ static void SetPhase(int p) {
 static void EnsureEndSceneHook();
 
 static DWORD WINAPI WorkerThread(LPVOID) {
+    if (!g_playerName.empty()) {
+        std::string conn;
+        while (true) {
+            if (FetchString("/connect?n=" + g_playerName, conn) && !conn.empty() && conn[0] == '1') break;
+            Sleep(50);
+        }
+        EnsureEndSceneHook();
+        LogMsg("OnPlayerConnect signaled by server, starting manifest fetch");
+    }
+
     std::string manifest;
     bool got = false;
     for (int i = 0; i < 15 && !got; ++i) {
@@ -395,8 +501,9 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             items.push_back(it);
         }
     }
-    { std::lock_guard<std::mutex> lk(g_mu); g_items = items; }
+    { std::lock_guard<std::mutex> lk(g_mu); g_items = items; g_allModels = models; g_modelsDirty = true; }
     if (needDownload) {
+        EnsureEndSceneHook();
         SetPhase(2);
         PostProgress(2, 0.0f);
     }
@@ -411,8 +518,11 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             while (dlActive) {
                 Sleep(300);
                 if (!dlActive) break;
+                EnsureEndSceneHook();
                 float sec = std::max(0.05f, (GetTickCount() - dlStart) / 1000.0f);
-                PostProgress(2, (float)(dlBytes / 1024.0) / sec);
+                float kbps = (float)(dlBytes / 1024.0) / sec;
+                { std::lock_guard<std::mutex> lk(g_mu); g_kbps = kbps; }
+                PostProgress(2, kbps);
             }
         });
     }
@@ -429,22 +539,35 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     if (progThread.joinable()) progThread.join();
 
     std::vector<ModelInfo> usable;
-    for (const ModelInfo& m : models) {
-        if (CacheValid(m.dff, m.sz1, m.crc1) && CacheValid(m.txd, m.sz2, m.crc2)) usable.push_back(m);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        size_t idx = 0;
+        for (const ModelInfo& m : models) {
+            bool dffOk = (idx < g_items.size()) && (g_items[idx].status == 2 || g_items[idx].status == 3);
+            idx++;
+            bool txdOk = (idx < g_items.size()) && (g_items[idx].status == 2 || g_items[idx].status == 3);
+            idx++;
+            if (!m.ifp.empty()) idx++;
+            if (dffOk && txdOk) usable.push_back(m);
+        }
+        g_models = usable;
     }
-    { std::lock_guard<std::mutex> lk(g_mu); g_models = usable; }
+    EnsureEndSceneHook();
     if (needDownload) {
         int fin = anyFail ? 4 : 3;
+        { std::lock_guard<std::mutex> lk(g_mu); g_kbps = 0.0f; }
         SetPhase(fin);
         PostProgress(fin, 0.0f);
     } else {
         SetPhase(5);
+        PostProgress(3, 0.0f);
     }
 
     while (true) {
         EnsureEndSceneHook();
         std::string text;
-        if (FetchString("/vehicles", text)) ParseVehicles(text);
+        std::string vpath = g_playerName.empty() ? "/vehicles" : ("/vehicles?n=" + g_playerName);
+        if (FetchString(vpath, text)) ParseVehicles(text);
         Sleep(200);
     }
     return 0;
@@ -967,68 +1090,6 @@ static void ProcessVehicles() {
 }
 
 
-static const char GL_CH[] = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:%.-_/()[],+=|?!#";
-static const unsigned char GL[][5] = {
-    {0x00,0x00,0x00,0x00,0x00},
-    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
-    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},
-    {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},
-    {0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},
-    {0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},
-    {0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},{0x7F,0x09,0x09,0x09,0x06},
-    {0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},
-    {0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
-    {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},
-    {0x00,0x36,0x36,0x00,0x00},{0x23,0x13,0x08,0x64,0x62},{0x00,0x60,0x60,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},
-    {0x40,0x40,0x40,0x40,0x40},{0x20,0x10,0x08,0x04,0x02},{0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},
-    {0x00,0x7F,0x41,0x41,0x00},{0x00,0x41,0x41,0x7F,0x00},{0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x3E,0x08,0x08},
-    {0x14,0x14,0x14,0x14,0x14},{0x00,0x00,0x7F,0x00,0x00},{0x02,0x01,0x51,0x09,0x06},{0x00,0x00,0x5F,0x00,0x00},
-    {0x14,0x7F,0x14,0x7F,0x14}
-};
-
-struct Vtx { float x, y, z, rhw; DWORD c; };
-static std::vector<Vtx> g_vb;
-
-static void Rect(float x, float y, float w, float h, DWORD c) {
-    Vtx a{ x, y, 0.0f, 1.0f, c }, b{ x + w, y, 0.0f, 1.0f, c };
-    Vtx d{ x, y + h, 0.0f, 1.0f, c }, e{ x + w, y + h, 0.0f, 1.0f, c };
-    g_vb.push_back(a); g_vb.push_back(b); g_vb.push_back(d);
-    g_vb.push_back(b); g_vb.push_back(e); g_vb.push_back(d);
-}
-
-static int GlyphIndex(char ch) {
-    ch = (char)toupper((unsigned char)ch);
-    const char* p = strchr(GL_CH, ch);
-    if (!p || !ch) return (int)(strchr(GL_CH, '?') - GL_CH);
-    return (int)(p - GL_CH);
-}
-
-static void Text(float x, float y, int u, DWORD c, const std::string& s) {
-    for (char ch : s) {
-        const unsigned char* g = GL[GlyphIndex(ch)];
-        for (int col = 0; col < 5; ++col) {
-            int row = 0;
-            while (row < 7) {
-                if (g[col] & (1 << row)) {
-                    int start = row;
-                    while (row < 7 && (g[col] & (1 << row))) ++row;
-                    Rect(x + col * u, y + start * u, (float)u, (float)((row - start) * u), c);
-                } else {
-                    ++row;
-                }
-            }
-        }
-        x += 6 * u;
-    }
-}
-
-static float TextW(int u, const std::string& s) { return (float)(s.size() * 6 * u); }
-
-static std::string Fit(const std::string& s, size_t n) {
-    return s.size() <= n ? s : s.substr(0, n - 1) + ".";
-}
-
 static std::string SizeText(unsigned b) {
     char t[32];
     if (b >= 1048576) snprintf(t, sizeof t, "%.1f MB", b / 1048576.0);
@@ -1036,103 +1097,427 @@ static std::string SizeText(unsigned b) {
     return t;
 }
 
-static void BuildOverlay(float sw, float sh) {
+static IDirect3DTexture9* g_dlTex = nullptr;
+static int g_dlTexW = 0;
+static int g_dlTexH = 0;
+static DWORD g_lastRedraw = 0;
+static int g_lastDrawPhase = -1;
+static ULONG_PTR g_gdipToken = 0;
+
+static void EnsureGdiplus() {
+    if (!g_gdipToken) {
+        Gdiplus::GdiplusStartupInput in;
+        Gdiplus::GdiplusStartup(&g_gdipToken, &in, nullptr);
+    }
+}
+
+static void UploadBitmapToTex(Gdiplus::Bitmap& bmp, int W, int H);
+
+static void AddRoundRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+static std::wstring ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static void RenderOverlayBitmap(int W, int H, int phase, float kbps, const std::vector<Item>& items, int start, int shown, unsigned total, unsigned done, int finished) {
+    EnsureGdiplus();
+    Gdiplus::Bitmap bmp(W, H, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+    Gdiplus::GraphicsPath card;
+    AddRoundRect(card, 0.5f, 0.5f, (float)W - 1.0f, (float)H - 1.0f, 10.0f);
+
+    Gdiplus::SolidBrush bgBrush(Gdiplus::Color(238, 17, 21, 28));
+    g.FillPath(&bgBrush, &card);
+
+    // Clip header bar to the rounded card so top corners stay smooth.
+    g.SetClip(&card);
+    Gdiplus::SolidBrush hdrBrush(Gdiplus::Color(255, 24, 30, 41));
+    g.FillRectangle(&hdrBrush, 0.0f, 0.0f, (float)W, 42.0f);
+    g.ResetClip();
+
+    Gdiplus::Pen borderPen(Gdiplus::Color(255, 44, 54, 72), 1.0f);
+    g.DrawPath(&borderPen, &card);
+    g.DrawLine(&borderPen, 1.0f, 42.0f, (float)W - 1.0f, 42.0f);
+
+    Gdiplus::FontFamily ff(L"Segoe UI");
+    Gdiplus::Font fTitle(&ff, 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font fSub(&ff, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font fCol(&ff, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font fRow(&ff, 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font fRowBold(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+    Gdiplus::StringFormat sfLeft;
+    sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+    sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::StringFormat sfRight;
+    sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+    sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::SolidBrush cWhite(Gdiplus::Color(255, 241, 245, 249));
+    Gdiplus::SolidBrush cMuted(Gdiplus::Color(255, 148, 163, 184));
+    Gdiplus::SolidBrush cDim(Gdiplus::Color(255, 100, 116, 139));
+    Gdiplus::SolidBrush cText(Gdiplus::Color(255, 226, 232, 240));
+    Gdiplus::SolidBrush cAccent(Gdiplus::Color(255, 56, 189, 248));
+    Gdiplus::SolidBrush cGreen(Gdiplus::Color(255, 74, 222, 128));
+    Gdiplus::SolidBrush cRed(Gdiplus::Color(255, 248, 113, 113));
+
+    g.DrawString(L"Downloading Models", -1, &fTitle, Gdiplus::RectF(18.0f, 0.0f, 260.0f, 42.0f), &sfLeft, &cWhite);
+    char hdrStats[64];
+    if (phase == 2) snprintf(hdrStats, sizeof hdrStats, "[%d/%d]   %.1f KB/s", finished, (int)items.size(), kbps);
+    else snprintf(hdrStats, sizeof hdrStats, "[%d/%d]", finished, (int)items.size());
+    g.DrawString(ToWide(hdrStats).c_str(), -1, &fSub, Gdiplus::RectF(260.0f, 0.0f, (float)W - 278.0f, 42.0f), &sfRight, &cMuted);
+
+    float y = 46.0f;
+    g.DrawString(L"TYPE", -1, &fCol, Gdiplus::RectF(18.0f, y, 80.0f, 24.0f), &sfLeft, &cDim);
+    g.DrawString(L"FILE", -1, &fCol, Gdiplus::RectF(104.0f, y, (float)W - 210.0f, 24.0f), &sfLeft, &cDim);
+    g.DrawString(L"PROGRESS", -1, &fCol, Gdiplus::RectF((float)W - 118.0f, y, 100.0f, 24.0f), &sfRight, &cDim);
+    y += 26.0f;
+    Gdiplus::Pen rowDivPen(Gdiplus::Color(140, 38, 48, 66), 1.0f);
+    g.DrawLine(&rowDivPen, 16.0f, y - 1.0f, (float)W - 16.0f, y - 1.0f);
+
+    Gdiplus::SolidBrush rowAlt(Gdiplus::Color(10, 255, 255, 255));
+    Gdiplus::SolidBrush rowActive(Gdiplus::Color(26, 56, 189, 248));
+    for (int i = 0; i < shown; ++i) {
+        const Item& it = items[start + i];
+        Gdiplus::RectF rr(10.0f, y, (float)W - 20.0f, 26.0f);
+        if (it.status == 1) {
+            g.FillRectangle(&rowActive, rr);
+            g.FillRectangle(&cAccent, 10.0f, y + 3.0f, 2.5f, 20.0f);
+        } else if (i % 2 == 1) {
+            g.FillRectangle(&rowAlt, rr);
+        }
+
+        g.DrawString(ToWide(it.type).c_str(), -1, &fRow, Gdiplus::RectF(18.0f, y, 82.0f, 26.0f), &sfLeft, &cMuted);
+        g.DrawString(ToWide(it.name).c_str(), -1, &fRow, Gdiplus::RectF(104.0f, y, (float)W - 210.0f, 26.0f), &sfLeft, &cText);
+
+        unsigned pct = it.size ? (unsigned)((unsigned long long)std::min(it.done, it.size) * 100 / it.size) : 0u;
+        char stBuf[24];
+        Gdiplus::SolidBrush* stBrush = &cDim;
+        Gdiplus::Font* stFont = &fRow;
+        if (it.status == 1) {
+            snprintf(stBuf, sizeof stBuf, "%u%%", pct);
+            stBrush = &cAccent;
+            stFont = &fRowBold;
+        } else if (it.status == 2 || it.status == 3) {
+            snprintf(stBuf, sizeof stBuf, "100%%");
+            stBrush = &cGreen;
+            stFont = &fRowBold;
+        } else if (it.status == 4) {
+            snprintf(stBuf, sizeof stBuf, "FAILED");
+            stBrush = &cRed;
+            stFont = &fRowBold;
+        } else {
+            snprintf(stBuf, sizeof stBuf, "0%%");
+        }
+        g.DrawString(ToWide(stBuf).c_str(), -1, stFont, Gdiplus::RectF((float)W - 118.0f, y, 100.0f, 26.0f), &sfRight, stBrush);
+        y += 26.0f;
+    }
+
+    float fy = (float)H - 52.0f;
+    g.DrawLine(&rowDivPen, 16.0f, fy, (float)W - 16.0f, fy);
+
+    float barX = 18.0f, barY = fy + 12.0f, barW = (float)W - 36.0f, barH = 6.0f;
+    Gdiplus::GraphicsPath trackPath;
+    AddRoundRect(trackPath, barX, barY, barW, barH, 3.0f);
+    Gdiplus::SolidBrush trackBrush(Gdiplus::Color(255, 30, 41, 59));
+    g.FillPath(&trackBrush, &trackPath);
+
+    float sumFrac = 0.0f;
+    for (const auto& it : items) {
+        if (it.status == 2 || it.status == 3) sumFrac += 1.0f;
+        else if (it.status == 1 && it.size > 0) sumFrac += std::min(1.0f, (float)it.done / (float)it.size);
+    }
+    float frac = items.empty() ? 0.0f : std::min(1.0f, sumFrac / (float)items.size());
+    if (phase == 2 && finished < (int)items.size() && frac > 0.99f) frac = 0.99f;
+    if (frac > 0.005f) {
+        float fw = std::max(6.0f, barW * frac);
+        Gdiplus::GraphicsPath fillPath;
+        AddRoundRect(fillPath, barX, barY, fw, barH, 3.0f);
+        Gdiplus::SolidBrush* fillBrush = (phase == 4) ? &cRed : ((phase == 3) ? &cGreen : &cAccent);
+        g.FillPath(fillBrush, &fillPath);
+    }
+
+    char footLeft[96];
+    unsigned pctTotal = (unsigned)(frac * 100.0f);
+    if (phase == 2 && finished < (int)items.size() && pctTotal >= 100) pctTotal = 99;
+    snprintf(footLeft, sizeof footLeft, "%u%%   %s / %s", pctTotal, SizeText(done).c_str(), SizeText(total).c_str());
+    g.DrawString(ToWide(footLeft).c_str(), -1, &fSub, Gdiplus::RectF(18.0f, fy + 23.0f, 280.0f, 22.0f), &sfLeft, &cText);
+
+    const wchar_t* note = (phase == 2) ? L"Downloading..." : ((phase == 3) ? L"All models ready" : L"Some files failed");
+    Gdiplus::SolidBrush* noteBrush = (phase == 4) ? &cRed : ((phase == 3) ? &cGreen : &cMuted);
+    g.DrawString(note, -1, &fSub, Gdiplus::RectF((float)W - 220.0f, fy + 23.0f, 202.0f, 22.0f), &sfRight, noteBrush);
+
+    UploadBitmapToTex(bmp, W, H);
+}
+
+static void UploadBitmapToTex(Gdiplus::Bitmap& bmp, int W, int H) {
+    Gdiplus::BitmapData bd;
+    Gdiplus::Rect lockR(0, 0, W, H);
+    if (bmp.LockBits(&lockR, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) == Gdiplus::Ok) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(g_dlTex->LockRect(0, &lr, nullptr, 0))) {
+            const BYTE* src = (const BYTE*)bd.Scan0;
+            BYTE* dst = (BYTE*)lr.pBits;
+            for (int row = 0; row < H; ++row) {
+                memcpy(dst + row * lr.Pitch, src + row * bd.Stride, (size_t)W * 4);
+            }
+            g_dlTex->UnlockRect(0);
+        }
+        bmp.UnlockBits(&bd);
+    }
+}
+
+static void RenderModelsPanelBitmap(int W, int H, const std::vector<ModelInfo>& allM, const std::vector<ModelInfo>& readyM, int start, int shown) {
+    EnsureGdiplus();
+    Gdiplus::Bitmap bmp(W, H, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+    Gdiplus::GraphicsPath card;
+    AddRoundRect(card, 0.5f, 0.5f, (float)W - 1.0f, (float)H - 1.0f, 10.0f);
+
+    Gdiplus::SolidBrush bgBrush(Gdiplus::Color(238, 17, 21, 28));
+    g.FillPath(&bgBrush, &card);
+
+    g.SetClip(&card);
+    Gdiplus::SolidBrush hdrBrush(Gdiplus::Color(255, 24, 30, 41));
+    g.FillRectangle(&hdrBrush, 0.0f, 0.0f, (float)W, 42.0f);
+    g.ResetClip();
+
+    Gdiplus::Pen borderPen(Gdiplus::Color(255, 44, 54, 72), 1.0f);
+    g.DrawPath(&borderPen, &card);
+    g.DrawLine(&borderPen, 1.0f, 42.0f, (float)W - 1.0f, 42.0f);
+
+    Gdiplus::FontFamily ff(L"Segoe UI");
+    Gdiplus::Font fTitle(&ff, 13.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font fSub(&ff, 11.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font fCol(&ff, 10.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::Font fRow(&ff, 12.0f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::Font fRowBold(&ff, 12.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+    Gdiplus::StringFormat sfLeft;
+    sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+    sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::StringFormat sfRight;
+    sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+    sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    Gdiplus::SolidBrush cWhite(Gdiplus::Color(255, 241, 245, 249));
+    Gdiplus::SolidBrush cMuted(Gdiplus::Color(255, 148, 163, 184));
+    Gdiplus::SolidBrush cDim(Gdiplus::Color(255, 100, 116, 139));
+    Gdiplus::SolidBrush cText(Gdiplus::Color(255, 226, 232, 240));
+    Gdiplus::SolidBrush cAccent(Gdiplus::Color(255, 56, 189, 248));
+    Gdiplus::SolidBrush cGreen(Gdiplus::Color(255, 74, 222, 128));
+    Gdiplus::SolidBrush cRed(Gdiplus::Color(255, 248, 113, 113));
+
+    unsigned long long totalBytes = 0;
+    for (const auto& m : allM) totalBytes += (unsigned long long)m.sz1 + m.sz2 + m.sz3;
+    char totalSz[32];
+    if (totalBytes >= 1048576ULL) snprintf(totalSz, sizeof totalSz, "%.1f MB", totalBytes / 1048576.0);
+    else snprintf(totalSz, sizeof totalSz, "%.1f KB", totalBytes / 1024.0);
+
+    g.DrawString(L"Custom Models", -1, &fTitle, Gdiplus::RectF(18.0f, 0.0f, 200.0f, 42.0f), &sfLeft, &cWhite);
+    char hdrStats[64];
+    snprintf(hdrStats, sizeof hdrStats, "%u models   %s", (unsigned)allM.size(), totalSz);
+    g.DrawString(ToWide(hdrStats).c_str(), -1, &fSub, Gdiplus::RectF(210.0f, 0.0f, (float)W - 256.0f, 42.0f), &sfRight, &cMuted);
+
+    Gdiplus::GraphicsPath closePath;
+    AddRoundRect(closePath, (float)W - 36.0f, 8.0f, 26.0f, 26.0f, 6.0f);
+    if (g_closeHover) {
+        Gdiplus::SolidBrush closeBg(Gdiplus::Color(60, 248, 113, 113));
+        g.FillPath(&closeBg, &closePath);
+    }
+    Gdiplus::Pen closePen(g_closeHover ? Gdiplus::Color(255, 248, 113, 113) : Gdiplus::Color(255, 148, 163, 184), 1.6f);
+    float cx = (float)W - 23.0f, cy = 21.0f;
+    g.DrawLine(&closePen, cx - 4.5f, cy - 4.5f, cx + 4.5f, cy + 4.5f);
+    g.DrawLine(&closePen, cx + 4.5f, cy - 4.5f, cx - 4.5f, cy + 4.5f);
+
+    float y = 46.0f;
+    g.DrawString(L"ID", -1, &fCol, Gdiplus::RectF(18.0f, y, 64.0f, 24.0f), &sfLeft, &cDim);
+    g.DrawString(L"MODEL", -1, &fCol, Gdiplus::RectF(86.0f, y, (float)W - 310.0f, 24.0f), &sfLeft, &cDim);
+    g.DrawString(L"BASE", -1, &fCol, Gdiplus::RectF((float)W - 224.0f, y, 52.0f, 24.0f), &sfRight, &cDim);
+    g.DrawString(L"SIZE", -1, &fCol, Gdiplus::RectF((float)W - 168.0f, y, 76.0f, 24.0f), &sfRight, &cDim);
+    g.DrawString(L"STATUS", -1, &fCol, Gdiplus::RectF((float)W - 88.0f, y, 70.0f, 24.0f), &sfRight, &cDim);
+    y += 26.0f;
+    Gdiplus::Pen rowDivPen(Gdiplus::Color(140, 38, 48, 66), 1.0f);
+    g.DrawLine(&rowDivPen, 16.0f, y - 1.0f, (float)W - 16.0f, y - 1.0f);
+
+    Gdiplus::SolidBrush rowAlt(Gdiplus::Color(10, 255, 255, 255));
+    for (int i = 0; i < shown; ++i) {
+        const ModelInfo& m = allM[start + i];
+        if (i % 2 == 1) g.FillRectangle(&rowAlt, 10.0f, y, (float)W - 20.0f, 26.0f);
+
+        bool isReady = false;
+        for (const auto& r : readyM) if (r.id == m.id) { isReady = true; break; }
+
+        char idBuf[16], baseBuf[16];
+        snprintf(idBuf, sizeof idBuf, "%d", m.id);
+        snprintf(baseBuf, sizeof baseBuf, "%d", m.base);
+        unsigned mSz = m.sz1 + m.sz2 + m.sz3;
+
+        g.DrawString(ToWide(idBuf).c_str(), -1, &fRowBold, Gdiplus::RectF(18.0f, y, 64.0f, 26.0f), &sfLeft, &cAccent);
+        g.DrawString(ToWide(m.dff).c_str(), -1, &fRow, Gdiplus::RectF(86.0f, y, (float)W - 310.0f, 26.0f), &sfLeft, &cText);
+        g.DrawString(ToWide(baseBuf).c_str(), -1, &fRow, Gdiplus::RectF((float)W - 224.0f, y, 52.0f, 26.0f), &sfRight, &cMuted);
+        g.DrawString(ToWide(SizeText(mSz)).c_str(), -1, &fRow, Gdiplus::RectF((float)W - 168.0f, y, 76.0f, 26.0f), &sfRight, &cText);
+        g.DrawString(isReady ? L"READY" : L"MISSING", -1, &fRowBold, Gdiplus::RectF((float)W - 88.0f, y, 70.0f, 26.0f), &sfRight, isReady ? &cGreen : &cRed);
+        y += 26.0f;
+    }
+
+    if (allM.empty()) {
+        g.DrawString(L"No custom models registered on this server.", -1, &fSub, Gdiplus::RectF(18.0f, y, (float)W - 36.0f, 34.0f), &sfLeft, &cMuted);
+    }
+
+    if ((int)allM.size() > shown && shown > 0) {
+        float sbX = (float)W - 8.0f, sbY = 74.0f, sbH = (float)(shown * 26) - 4.0f;
+        Gdiplus::GraphicsPath sbTrack;
+        AddRoundRect(sbTrack, sbX, sbY, 3.5f, sbH, 1.75f);
+        Gdiplus::SolidBrush sbTrackBr(Gdiplus::Color(255, 30, 41, 59));
+        g.FillPath(&sbTrackBr, &sbTrack);
+
+        float thumbH = std::max(18.0f, sbH * ((float)shown / (float)allM.size()));
+        int maxSc = (int)allM.size() - shown;
+        float thumbY = sbY + (maxSc > 0 ? (sbH - thumbH) * ((float)start / (float)maxSc) : 0.0f);
+        Gdiplus::GraphicsPath sbThumb;
+        AddRoundRect(sbThumb, sbX, thumbY, 3.5f, thumbH, 1.75f);
+        Gdiplus::SolidBrush sbThumbBr(Gdiplus::Color(200, 100, 116, 139));
+        g.FillPath(&sbThumbBr, &sbThumb);
+    }
+
+    float fy = (float)H - 38.0f;
+    g.DrawLine(&rowDivPen, 16.0f, fy, (float)W - 16.0f, fy);
+    char footLeft[64];
+    if ((int)allM.size() > shown) snprintf(footLeft, sizeof footLeft, "Showing %d-%d of %u   (Scroll / Up-Down)", start + 1, start + shown, (unsigned)allM.size());
+    else snprintf(footLeft, sizeof footLeft, "Total: %u models (%s)", (unsigned)allM.size(), totalSz);
+    g.DrawString(ToWide(footLeft).c_str(), -1, &fSub, Gdiplus::RectF(18.0f, fy + 8.0f, 300.0f, 22.0f), &sfLeft, &cMuted);
+    g.DrawString(L"Press F3 or click X to close", -1, &fSub, Gdiplus::RectF((float)W - 220.0f, fy + 8.0f, 202.0f, 22.0f), &sfRight, &cDim);
+
+    UploadBitmapToTex(bmp, W, H);
+}
+
+static void ReleaseOverlayTex() {
+    if (g_dlTex) {
+        g_dlTex->Release();
+        g_dlTex = nullptr;
+    }
+    g_dlTexW = 0;
+    g_dlTexH = 0;
+}
+
+static void DrawOverlay(IDirect3DDevice9* dev) {
     int phase;
     DWORD ptick;
+    float kbps;
     std::vector<Item> items;
+    std::vector<ModelInfo> allM, readyM;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         phase = g_phase;
         ptick = g_phaseTick;
+        kbps = g_kbps;
         items = g_items;
+        allM = g_allModels;
+        readyM = g_models;
     }
-    if (phase < 2 || phase == 5) return;
     DWORD age = GetTickCount() - ptick;
-    if ((phase == 3 && age > 2500) || (phase == 4 && age > 6000)) return;
-
-    int u = std::max(2, (int)(sh / 450.0f));
-    float cw = 6.0f * u;
-    float lh = 11.0f * u;
-    float pad = 6.0f * u;
-    float w = std::min(sw * 0.92f, cw * 70.0f);
-    const int maxRows = 10;
-    int shown = (int)std::min<size_t>(items.size(), maxRows);
-    float h = lh * 1.6f + pad + lh + shown * lh + pad + lh * 2.6f + pad;
-    float x = std::floor((sw - w) / 2.0f);
-    float y = std::floor((sh - h) / 2.0f);
-
-    unsigned total = 0, done = 0;
-    int curIdx = 0, finished = 0;
-    for (size_t i = 0; i < items.size(); ++i) {
-        total += items[i].size;
-        done += std::min(items[i].done, items[i].size);
-        if (items[i].status == 1) curIdx = (int)i;
-        if (items[i].status >= 2) ++finished;
-    }
-    int start = std::max(0, std::min(curIdx - maxRows / 2, (int)items.size() - shown));
-
-    Rect(x - 2, y - 2, w + 4, h + 4, 0xFF000000);
-    Rect(x, y, w, h, 0xE6141414);
-    Rect(x, y, w, lh * 1.6f, 0xFF262626);
-    std::string title = "CUSTOM VEHICLE MODELS";
-    Text(x + (w - TextW(u, title)) / 2.0f, y + lh * 0.3f, u, 0xFFFFFFFF, title);
-
-    float cx1 = x + pad;
-    float cx2 = x + pad + cw * 40.0f;
-    float cx3 = x + pad + cw * 54.0f;
-    float ry = y + lh * 1.6f + pad;
-    Text(cx1, ry, u, 0xFFA9C4E4, "FILE");
-    Text(cx2, ry, u, 0xFFA9C4E4, "SIZE");
-    Text(cx3, ry, u, 0xFFA9C4E4, "STATUS");
-    ry += lh;
-    for (int i = 0; i < shown; ++i) {
-        const Item& it = items[start + i];
-        if (i % 2 == 0) Rect(x + 2, ry - u, w - 4, lh, 0x30FFFFFF);
-        Text(cx1, ry, u, 0xFFFFFFFF, Fit(it.name, 38));
-        Text(cx2, ry, u, 0xFFDDDDDD, SizeText(it.size));
-        std::string st;
-        DWORD col = 0xFFAAAAAA;
-        char t[24];
-        switch (it.status) {
-        case 1:
-            snprintf(t, sizeof t, "%u%%", it.size ? (unsigned)((unsigned long long)it.done * 100 / it.size) : 0u);
-            st = t; col = 0xFFFFD24D; break;
-        case 2: st = "DONE"; col = 0xFF66DD66; break;
-        case 3: st = "CACHED"; col = 0xFF8FB4FF; break;
-        case 4: st = "FAILED"; col = 0xFFFF5555; break;
-        default: st = "WAITING"; break;
-        }
-        Text(cx3, ry, u, col, st);
-        ry += lh;
+    bool showDl = !(phase < 2 || phase == 5 || (phase == 3 && age > 2500) || (phase == 4 && age > 6000) || items.empty());
+    bool showPanel = !showDl && g_showModelsPanel;
+    if (!showDl && !showPanel) {
+        ReleaseOverlayTex();
+        return;
     }
 
-    float by = y + h - pad - lh * 2.6f + lh * 0.2f;
-    float bw = w - pad * 2.0f;
-    float frac = total ? (float)done / (float)total : 0.0f;
-    Rect(cx1, by, bw, 5.0f * u, 0xFF303030);
-    Rect(cx1, by, bw * frac, 5.0f * u, phase == 4 ? 0xFFFF5555 : 0xFF4BB3FF);
-    char line[96];
-    snprintf(line, sizeof line, "%d/%d FILES   %u%%   %s / %s", finished, (int)items.size(),
-             (unsigned)(frac * 100.0f), SizeText(done).c_str(), SizeText(total).c_str());
-    Text(cx1, by + 7.0f * u, u, 0xFFFFFFFF, line);
-    std::string note = phase == 2 ? "PLEASE WAIT, DOWNLOADING MODELS..." : (phase == 3 ? "ALL MODELS READY" : "SOME FILES FAILED TO DOWNLOAD");
-    Text(cx1, by + 7.0f * u + lh, u, phase == 4 ? 0xFFFF5555 : 0xFF66DD66, note);
-}
-
-static void DrawOverlay(IDirect3DDevice9* dev) {
     D3DVIEWPORT9 vp;
     if (FAILED(dev->GetViewport(&vp)) || vp.Width < 200 || vp.Height < 150) return;
-    g_vb.clear();
-    BuildOverlay((float)vp.Width, (float)vp.Height);
-    if (g_vb.empty()) return;
+
+    const int maxRows = 10;
+    int shown = showDl ? (int)std::min<size_t>(items.size(), maxRows) : std::max(1, (int)std::min<size_t>(allM.size(), maxRows));
+    int W = std::min(560, (int)(vp.Width * 0.90f));
+    int H = showDl ? (46 + 26 + shown * 26 + 8 + 52) : (46 + 26 + shown * 26 + 8 + 38);
+
+    if (!g_dlTex || g_dlTexW != W || g_dlTexH != H) {
+        ReleaseOverlayTex();
+        HRESULT hr = dev->CreateTexture(W, H, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &g_dlTex, nullptr);
+        if (FAILED(hr) || !g_dlTex) {
+            hr = dev->CreateTexture(W, H, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_dlTex, nullptr);
+        }
+        if (FAILED(hr) || !g_dlTex) {
+            static bool loggedErr = false;
+            if (!loggedErr) { loggedErr = true; LogMsg("DrawOverlay: CreateTexture(%dx%d) failed hr=0x%08X", W, H, (unsigned)hr); }
+            return;
+        }
+        g_dlTexW = W;
+        g_dlTexH = H;
+        g_lastRedraw = 0;
+        g_modelsDirty = true;
+    }
+
+    if (showDl) {
+        DWORD now = GetTickCount();
+        if (now - g_lastRedraw >= 80 || phase != g_lastDrawPhase) {
+            g_lastRedraw = now;
+            g_lastDrawPhase = phase;
+            unsigned total = 0, done = 0;
+            int curIdx = 0, finished = 0;
+            for (size_t i = 0; i < items.size(); ++i) {
+                total += items[i].size;
+                done += std::min(items[i].done, items[i].size);
+                if (items[i].status == 1) curIdx = (int)i;
+                if (items[i].status >= 2) ++finished;
+            }
+            int start = std::max(0, std::min(curIdx - maxRows / 2, (int)items.size() - shown));
+            RenderOverlayBitmap(W, H, phase, kbps, items, start, shown, total, done, finished);
+        }
+    } else if (g_modelsDirty) {
+        g_modelsDirty = false;
+        int maxScroll = std::max(0, (int)allM.size() - shown);
+        if (g_modelsScroll > maxScroll) g_modelsScroll = maxScroll;
+        if (g_modelsScroll < 0) g_modelsScroll = 0;
+        RenderModelsPanelBitmap(W, H, allM, readyM, g_modelsScroll, (int)std::min<size_t>(allM.size(), maxRows));
+    }
+
+    float x = std::floor(((float)vp.Width - (float)W) * 0.5f) - 0.5f;
+    float y = std::floor(((float)vp.Height - (float)H) * 0.5f) - 0.5f;
+    g_panelX = (int)x; g_panelY = (int)y; g_panelW = W; g_panelH = H;
+    struct TexVtx { float x, y, z, rhw, u, v; };
+    TexVtx q[4] = {
+        { x,          y,          0.0f, 1.0f, 0.0f, 0.0f },
+        { x + W,      y,          0.0f, 1.0f, 1.0f, 0.0f },
+        { x,          y + H,      0.0f, 1.0f, 0.0f, 1.0f },
+        { x + W,      y + H,      0.0f, 1.0f, 1.0f, 1.0f }
+    };
 
     IDirect3DStateBlock9* sb = nullptr;
     if (FAILED(dev->CreateStateBlock(D3DSBT_ALL, &sb)) || !sb) return;
     sb->Capture();
     dev->SetPixelShader(nullptr);
     dev->SetVertexShader(nullptr);
-    dev->SetTexture(0, nullptr);
-    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    dev->SetTexture(0, g_dlTex);
+    dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1);
     dev->SetRenderState(D3DRS_ZENABLE, FALSE);
     dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
@@ -1146,17 +1531,33 @@ static void DrawOverlay(IDirect3DDevice9* dev) {
     dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
     dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
     dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
     dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    size_t off = 0;
-    while (off < g_vb.size()) {
-        size_t n = std::min<size_t>(g_vb.size() - off, 30000);
-        n -= n % 3;
-        if (n == 0) break;
-        dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(n / 3), &g_vb[off], sizeof(Vtx));
-        off += n;
+    dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+    dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(TexVtx));
+
+    if (showPanel && g_gameHwnd) {
+        POINT pt{};
+        if (GetCursorPos(&pt) && ScreenToClient(g_gameHwnd, &pt)) {
+            float cx = (float)pt.x, cy = (float)pt.y;
+            struct ColVtx { float x, y, z, rhw; DWORD c; };
+            ColVtx cur[6] = {
+                { cx,         cy,         0.0f, 1.0f, 0xFF0F172A },
+                { cx + 15.0f, cy + 10.0f, 0.0f, 1.0f, 0xFF0F172A },
+                { cx + 4.0f,  cy + 16.0f, 0.0f, 1.0f, 0xFF0F172A },
+                { cx + 1.0f,  cy + 2.0f,  0.0f, 1.0f, 0xFFF8FAFC },
+                { cx + 13.0f, cy + 10.0f, 0.0f, 1.0f, 0xFFF8FAFC },
+                { cx + 4.5f,  cy + 14.0f, 0.0f, 1.0f, 0xFFF8FAFC }
+            };
+            dev->SetTexture(0, nullptr);
+            dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+            dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+            dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 2, cur, sizeof(ColVtx));
+        }
     }
     sb->Apply();
     sb->Release();
@@ -1257,6 +1658,84 @@ static void UpdateVehicleAnimGroup() {
     LogMsg("UpdateVehicleAnimGroup: active block=%d swapped=%d", wantBlock, swapped);
 }
 
+static bool PointInCloseBtn(int mx, int my) {
+    int bx = g_panelX + g_panelW - 36;
+    int by = g_panelY + 8;
+    return mx >= bx && mx <= bx + 26 && my >= by && my <= by + 26;
+}
+
+static bool PointInPanel(int mx, int my) {
+    return mx >= g_panelX && mx <= g_panelX + g_panelW && my >= g_panelY && my <= g_panelY + g_panelH;
+}
+
+static LRESULT CALLBACK HookWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_showModelsPanel) {
+        if (msg == WM_MOUSEWHEEL) {
+            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            g_modelsScroll += (delta > 0) ? -1 : 1;
+            g_modelsDirty = true;
+            return 0;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            int mx = (short)LOWORD(lParam), my = (short)HIWORD(lParam);
+            bool hov = PointInCloseBtn(mx, my);
+            if (hov != g_closeHover) {
+                g_closeHover = hov;
+                g_modelsDirty = true;
+            }
+        }
+        if (msg == WM_LBUTTONDOWN) {
+            int mx = (short)LOWORD(lParam), my = (short)HIWORD(lParam);
+            if (PointInCloseBtn(mx, my)) {
+                g_showModelsPanel = false;
+                g_closeHover = false;
+                SetMouseUnlocked(false);
+                return 0;
+            }
+            if (PointInPanel(mx, my)) return 0;
+        }
+    }
+    return CallWindowProcA(g_origWndProc, hwnd, msg, wParam, lParam);
+}
+
+static void EnsureWndProcHook(IDirect3DDevice9* dev) {
+    if (g_origWndProc) return;
+    D3DDEVICE_CREATION_PARAMETERS cp{};
+    if (SUCCEEDED(dev->GetCreationParameters(&cp)) && cp.hFocusWindow) {
+        g_gameHwnd = cp.hFocusWindow;
+        g_origWndProc = (WNDPROC)SetWindowLongA(g_gameHwnd, GWL_WNDPROC, (LONG)HookWndProc);
+        if (g_origWndProc) LogMsg("WndProc hooked (hwnd=%p)", g_gameHwnd);
+    }
+}
+
+static void HandleModelsHotkey() {
+    static bool f3Prev = false, upPrev = false, downPrev = false;
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return;
+
+    bool f3 = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
+    if (f3 && !f3Prev && g_phase >= 3) {
+        g_showModelsPanel = !g_showModelsPanel;
+        g_closeHover = false;
+        g_modelsDirty = true;
+        SetMouseUnlocked(g_showModelsPanel);
+    }
+    f3Prev = f3;
+    SetMouseUnlocked(g_showModelsPanel);
+
+    if (g_showModelsPanel) {
+        bool up = (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+        bool down = (GetAsyncKeyState(VK_DOWN) & 0x8000) != 0;
+        if (up && !upPrev) { g_modelsScroll--; g_modelsDirty = true; }
+        if (down && !downPrev) { g_modelsScroll++; g_modelsDirty = true; }
+        upPrev = up; downPrev = down;
+    } else {
+        upPrev = downPrev = false;
+    }
+}
+
 static HRESULT __stdcall HookEndScene(IDirect3DDevice9* dev) {
     static bool firstCall = true;
     if (firstCall) {
@@ -1265,12 +1744,15 @@ static HRESULT __stdcall HookEndScene(IDirect3DDevice9* dev) {
     }
     static DWORD lastProc = 0;
     if (dev == *(IDirect3DDevice9**)Addr::DevicePtr) {
+        EnsureWndProcHook(dev);
+        HandleModelsHotkey();
         DWORD now = GetTickCount();
         if (now - lastProc >= 30) {
             lastProc = now;
             ProcessVehicles();
             UpdateVehicleAnimGroup();
         }
+        DrawOverlay(dev);
     }
     return g_origEndScene(dev);
 }

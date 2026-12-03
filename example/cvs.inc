@@ -13,6 +13,9 @@ native CVS_ClearVehicle(vehicleid);
 native CVS_SetModelAnim(customid, const ifp[]);
 native CVS_LoadModels();
 native CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], bodyLen);
+native CVS_BeginDownload(const playerName[]);
+native CVS_EndDownload(const playerName[]);
+native CVS_ToggleModelsPanel(const playerName[]);
 
 #define CVS_SYNC_INTERVAL 300
 #if !defined CVS_DIALOG_ID
@@ -20,6 +23,7 @@ native CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], body
 #endif
 
 static gCVS_VehModel[MAX_VEHICLES + 1];
+static gCVS_PlayerName[MAX_PLAYERS][MAX_PLAYER_NAME];
 static gCVS_Timer = -1;
 
 forward CVS_SyncTimer();
@@ -33,23 +37,50 @@ public CVS_SyncTimer()
         CVS_UpdateVehicle(v, x, y, z);
     }
 
-    static name[MAX_PLAYER_NAME], cap[128], body[2048];
+    static cap[128], body[2048];
     for (new p = 0, mp = GetPlayerPoolSize(); p <= mp; p++)
     {
         if (!IsPlayerConnected(p) || IsPlayerNPC(p)) continue;
-        GetPlayerName(p, name, sizeof(name));
-        new st = CVS_GetDownloadDialog(name, cap, sizeof(cap), body, sizeof(body));
-        if (st == 1)
+        if (gCVS_PlayerName[p][0] != '\0')
         {
-            ShowPlayerDialog(p, CVS_DIALOG_ID, DIALOG_STYLE_TABLIST_HEADERS, cap, body, "", "");
-        }
-        else if (st == 2)
-        {
-            ShowPlayerDialog(p, -1, DIALOG_STYLE_MSGBOX, "", "", "", "");
-            CallLocalFunction("OnPlayerCVSDownloadFinish", "i", p);
+            new st = CVS_GetDownloadDialog(gCVS_PlayerName[p], cap, sizeof(cap), body, sizeof(body));
+            if (st == 2)
+            {
+                CallLocalFunction("OnPlayerCVSDownloadFinish", "i", p);
+            }
         }
     }
     return 1;
+}
+
+stock CVS_StartPlayerDownload(playerid)
+{
+    GetPlayerName(playerid, gCVS_PlayerName[playerid], MAX_PLAYER_NAME);
+    CVS_BeginDownload(gCVS_PlayerName[playerid]);
+    if (CVS_ModelCount() <= 0)
+    {
+        CallLocalFunction("OnPlayerCVSDownloadFinish", "i", playerid);
+    }
+    return 1;
+}
+
+stock CVS_ClearPlayerDownload(playerid)
+{
+    if (gCVS_PlayerName[playerid][0] == '\0') return 0;
+    new r = CVS_EndDownload(gCVS_PlayerName[playerid]);
+    gCVS_PlayerName[playerid][0] = '\0';
+    return r;
+}
+
+stock CVS_ShowModelsPanel(playerid)
+{
+    if (gCVS_PlayerName[playerid][0] != '\0')
+    {
+        return CVS_ToggleModelsPanel(gCVS_PlayerName[playerid]);
+    }
+    new name[MAX_PLAYER_NAME];
+    GetPlayerName(playerid, name, sizeof(name));
+    return CVS_ToggleModelsPanel(name);
 }
 
 stock CVS_Start()

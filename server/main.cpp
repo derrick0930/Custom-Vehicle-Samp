@@ -1,6 +1,25 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <cctype>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+typedef int SOCKET;
+#define INVALID_SOCKET (-1)
+#define closesocket close
+#define SD_BOTH SHUT_RDWR
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +70,8 @@ static std::mutex g_mu;
 static std::map<int, Model> g_models;
 static std::map<int, Veh> g_vehicles;
 static std::map<std::string, PlayerProgress> g_progress;
+static std::map<std::string, bool> g_connectedPlayers;
+static std::map<std::string, int> g_panelSeq;
 static std::atomic<bool> g_run{false};
 static SOCKET g_listen = INVALID_SOCKET;
 static std::thread g_thread;
@@ -107,7 +128,7 @@ static std::string GetStr(AMX* amx, cell param) {
 
 static bool SendAll(SOCKET s, const char* d, int n) {
     while (n > 0) {
-        int r = send(s, d, n, 0);
+        int r = send(s, d, n, MSG_NOSIGNAL);
         if (r <= 0) return false;
         d += r;
         n -= r;
@@ -140,7 +161,7 @@ static std::string BuildManifest() {
     return out;
 }
 
-static std::string BuildVehicles() {
+static std::string BuildVehicles(const std::string& pname) {
     std::string out;
     char line[160];
     std::lock_guard<std::mutex> lk(g_mu);
@@ -148,6 +169,13 @@ static std::string BuildVehicles() {
         snprintf(line, sizeof line, "V|%d|%d|%.2f|%.2f|%.2f\n", kv.first, kv.second.custom,
                  kv.second.x, kv.second.y, kv.second.z);
         out += line;
+    }
+    if (!pname.empty()) {
+        auto it = g_panelSeq.find(pname);
+        if (it != g_panelSeq.end()) {
+            snprintf(line, sizeof line, "T|%d\n", it->second);
+            out += line;
+        }
     }
     return out;
 }
@@ -165,13 +193,20 @@ static bool FindFile(const std::string& name, std::string& data) {
 static void HandleProgress(const std::string& req, const std::string& body) {
     std::string pname;
     size_t q = req.find("?n=");
-    if (q != std::string::npos) pname = req.substr(q + 3);
+    if (q != std::string::npos) {
+        size_t amp = req.find('&', q + 3);
+        pname = (amp == std::string::npos) ? req.substr(q + 3) : req.substr(q + 3, amp - (q + 3));
+    }
     if (pname.empty() || pname.size() > 32) return;
 
     PlayerProgress pr;
     size_t nl = body.find('\n');
     std::string header = (nl == std::string::npos) ? body : body.substr(0, nl);
     sscanf(header.c_str(), "%d|%d|%d|%f", &pr.phase, &pr.done, &pr.total, &pr.kbps);
+    if (pr.phase == 0) {
+        size_t qp = req.find("&phase=");
+        if (qp != std::string::npos) pr.phase = atoi(req.c_str() + qp + 7);
+    }
     if (nl != std::string::npos) pr.rows = body.substr(nl + 1);
 
     std::lock_guard<std::mutex> lk(g_mu);
@@ -180,9 +215,15 @@ static void HandleProgress(const std::string& req, const std::string& body) {
 }
 
 static void Handle(SOCKET c) {
+#ifdef _WIN32
     DWORD to = 8000;
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof to);
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof to);
+#else
+    timeval to{8, 0};
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
+#endif
     char buf[8192];
     int n = recv(c, buf, sizeof buf - 1, 0);
     if (n > 0) {
@@ -197,8 +238,18 @@ static void Handle(SOCKET c) {
         }
         if (method == "GET" && path == "/manifest") {
             Respond(c, 200, "text/plain", BuildManifest());
-        } else if (method == "GET" && path == "/vehicles") {
-            Respond(c, 200, "text/plain", BuildVehicles());
+        } else if (method == "GET" && path.compare(0, 8, "/connect") == 0) {
+            std::string pname;
+            size_t q = path.find("?n=");
+            if (q != std::string::npos) pname = path.substr(q + 3);
+            std::lock_guard<std::mutex> lk(g_mu);
+            bool ready = !pname.empty() && g_connectedPlayers.count(pname) > 0;
+            Respond(c, 200, "text/plain", ready ? "1" : "0");
+        } else if (method == "GET" && path.compare(0, 9, "/vehicles") == 0) {
+            std::string pname;
+            size_t q = path.find("?n=");
+            if (q != std::string::npos) pname = path.substr(q + 3);
+            Respond(c, 200, "text/plain", BuildVehicles(pname));
         } else if (method == "GET" && path.compare(0, 7, "/files/") == 0) {
             std::string name = path.substr(7);
             std::string data;
@@ -206,6 +257,20 @@ static void Handle(SOCKET c) {
             else Respond(c, 404, "text/plain", "");
         } else if (method == "POST" && path.compare(0, 9, "/progress") == 0) {
             size_t hdrEnd = req.find("\r\n\r\n");
+            if (hdrEnd != std::string::npos) {
+                size_t cl = 0;
+                size_t clPos = req.find("Content-Length:");
+                if (clPos == std::string::npos) clPos = req.find("content-length:");
+                if (clPos != std::string::npos && clPos < hdrEnd) {
+                    cl = (size_t)atoi(req.c_str() + clPos + 15);
+                    if (cl > 65536) cl = 65536;
+                }
+                while (req.size() < hdrEnd + 4 + cl) {
+                    int m = recv(c, buf, sizeof buf - 1, 0);
+                    if (m <= 0) break;
+                    req.append(buf, m);
+                }
+            }
             std::string body = (hdrEnd != std::string::npos) ? req.substr(hdrEnd + 4) : "";
             HandleProgress(path, body);
             Respond(c, 200, "text/plain", "OK");
@@ -223,7 +288,7 @@ static void AcceptLoop() {
         FD_ZERO(&fds);
         FD_SET(g_listen, &fds);
         timeval tv{0, 300000};
-        int r = select(0, &fds, nullptr, nullptr, &tv);
+        int r = select((int)g_listen + 1, &fds, nullptr, nullptr, &tv);
         if (r <= 0) continue;
         SOCKET c = accept(g_listen, nullptr, nullptr);
         if (c == INVALID_SOCKET) continue;
@@ -233,9 +298,11 @@ static void AcceptLoop() {
 
 static bool StartServer(int port) {
     if (g_run) return true;
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
     g_wsa = true;
+#endif
     g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (g_listen == INVALID_SOCKET) return false;
     int yes = 1;
@@ -260,8 +327,10 @@ static void StopServer() {
     if (g_thread.joinable()) g_thread.join();
     if (g_listen != INVALID_SOCKET) closesocket(g_listen);
     g_listen = INVALID_SOCKET;
+#ifdef _WIN32
     if (g_wsa) WSACleanup();
     g_wsa = false;
+#endif
 }
 
 static cell AMX_NATIVE_CALL n_CVS_Init(AMX* amx, cell* p) {
@@ -420,10 +489,11 @@ static bool LoadModelFromIni(int id, const std::string& dir, Model& m) {
 }
 
 static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
+    int loaded = 0;
+#ifdef _WIN32
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA("models\\*", &fd);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    int loaded = 0;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
         if (fd.cFileName[0] == '.') continue;
@@ -438,7 +508,55 @@ static cell AMX_NATIVE_CALL n_CVS_LoadModels(AMX* amx, cell* p) {
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+#else
+    DIR* d = opendir("models");
+    if (!d) return 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string dir = std::string("models/") + ent->d_name;
+        struct stat st{};
+        if (stat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        int id = atoi(ent->d_name);
+        if (id < 20001 || id > 30000) continue;
+        Model m;
+        if (!LoadModelFromIni(id, dir, m)) continue;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_models.count(id)) {
+            g_models[id] = std::move(m);
+            loaded++;
+        }
+    }
+    closedir(d);
+#endif
     return loaded;
+}
+
+static cell AMX_NATIVE_CALL n_CVS_BeginDownload(AMX* amx, cell* p) {
+    std::string pname = GetStr(amx, p[1]);
+    if (pname.empty()) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_connectedPlayers[pname] = true;
+    g_progress.erase(pname);
+    return 1;
+}
+
+static cell AMX_NATIVE_CALL n_CVS_EndDownload(AMX* amx, cell* p) {
+    std::string pname = GetStr(amx, p[1]);
+    if (pname.empty()) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_connectedPlayers.erase(pname);
+    g_progress.erase(pname);
+    g_panelSeq.erase(pname);
+    return 1;
+}
+
+static cell AMX_NATIVE_CALL n_CVS_ToggleModelsPanel(AMX* amx, cell* p) {
+    std::string pname = GetStr(amx, p[1]);
+    if (pname.empty()) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_panelSeq[pname] += 1;
+    return 1;
 }
 
 // CVS_GetDownloadDialog(const playerName[], caption[], capLen, body[], bodyLen)
@@ -480,6 +598,9 @@ static const AMX_NATIVE_INFO natives[] = {
     { "CVS_SetModelAnim",      n_CVS_SetModelAnim },
     { "CVS_LoadModels",        n_CVS_LoadModels },
     { "CVS_GetDownloadDialog", n_CVS_GetDownloadDialog },
+    { "CVS_BeginDownload",     n_CVS_BeginDownload },
+    { "CVS_EndDownload",       n_CVS_EndDownload },
+    { "CVS_ToggleModelsPanel", n_CVS_ToggleModelsPanel },
     { nullptr, nullptr }
 };
 

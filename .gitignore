@@ -1,6 +1,7 @@
 # Build output
 /dist/
 *.dll
+*.so
 *.asi
 *.exe
 *.o
