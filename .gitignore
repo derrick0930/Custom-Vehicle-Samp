@@ -1,5 +1,7 @@
 # Build output
+/build/
 /dist/
+/server/omp-sdk/
 *.dll
 *.so
 *.asi
@@ -26,10 +28,13 @@
 
 # Server runtime and configuration
 server.cfg
+config.json
 server_log.txt
+log.txt
 scriptfiles/
 npcmodes/
 plugins/
+components/
 users.json
 
 # Client runtime and cache

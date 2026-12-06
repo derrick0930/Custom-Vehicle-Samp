@@ -1,6 +1,6 @@
 # Custom Vehicle Skin
 
-Server-delivered custom vehicle models for all SA-MP versions.
+Server-delivered custom vehicle models for SA-MP and **open.mp** servers.
 
 ## Table of contents
 
@@ -31,9 +31,10 @@ Server-delivered custom vehicle models for all SA-MP versions.
 
 | Component | Output | Purpose |
 | --- | --- | --- |
-| Server plugin (`server/`) | `cvs.dll` / `cvs.so` | Registers and validates models (`.dff`, `.txd`, `.ifp`, `model.ini` folders), serves them over HTTP, coordinates `OnPlayerConnect` gating, and tracks download completion |
+| open.mp component (`server/omp_main.cpp`) | `dist/omp/cvs.dll` / `dist/omp/cvs.so` | Native open.mp server component (`components/`): registers models, serves them over HTTP, reads `network.port` / `network.bind` from `config.json`, auto-tracks vehicle positions/destruction and player disconnects, and handles GMX cleanly |
+| SA-MP server plugin (`server/main.cpp`) | `dist/cvs.dll` / `dist/cvs.so` | Legacy SA-MP plugin (`plugins/`): registers and validates models (`.dff`, `.txd`, `.ifp`, `model.ini` folders), serves them over HTTP, coordinates `OnPlayerConnect` gating, and tracks download completion |
 | Client plugin (`client/`) | `vehskin.asi` | Waits for `OnPlayerConnect`, renders a modern ImGui-style download table overlay, caches models, applies custom models/wheels/mudguards/lights, and swaps custom `.ifp` animations |
-| Gamemode include (`example/`) | `cvs.inc` | Pawn API used to gate `OnPlayerConnect` before login, create/track custom vehicles, and fire `OnPlayerCVSDownloadFinish` |
+| Gamemode include (`example/`) | `cvs.inc` | Pawn API (compatible with both `<a_samp>` and `<open.mp>`) used to gate `OnPlayerConnect` before login, create/track custom vehicles, and fire `OnPlayerCVSDownloadFinish` |
 
 Key features:
 
@@ -61,19 +62,26 @@ Key features:
 ```
 CustomVehicle/
 |-- client/
-|   |-- main.cpp          Client plugin source (vehskin.asi)
-|   `-- build.ps1         Legacy build script
+|   |-- main.cpp            Client plugin source (vehskin.asi)
+|   `-- build.ps1           Legacy build script
 |-- server/
-|   |-- main.cpp          Server plugin source (cvs.dll / cvs.so)
-|   `-- sdk/              SA-MP plugin SDK headers and sources
+|   |-- cvs_core.hpp        Shared server core (HTTP file server, models, AMX natives)
+|   |-- main.cpp            SA-MP server plugin entry point (cvs.dll / cvs.so)
+|   |-- omp_main.cpp        Native open.mp component entry point (components/cvs.dll / cvs.so)
+|   |-- plugin.def          MSVC export table for SA-MP plugin
+|   `-- sdk/                SA-MP plugin SDK headers and sources
 |-- example/
-|   |-- cvs.inc           Pawn include (copy to pawno/include)
-|   `-- example.pwn       Example gamemode with the /vehmodel command
-|-- docs/                 Images used by this README
-|-- models/               Place your .dff, .txd and .ifp files here (ignored by Git)
-|-- dist/                 Build output (ignored by Git)
-|-- build-windows.sh      Builds cvs.dll and vehskin.asi into dist/ (clang, Windows)
-|-- build-linux.sh        Builds cvs.so into dist/ (Zig, Linux)
+|   |-- cvs.inc             Pawn include (supports both <a_samp> and <open.mp>)
+|   |-- example.pwn         Example gamemode for SA-MP (zcmd)
+|   `-- example_omp.pwn     Example gamemode for open.mp (<open.mp>)
+|-- docs/                   Images used by this README
+|-- models/                 Place your .dff, .txd and .ifp files here (ignored by Git)
+|-- dist/                   Build output (ignored by Git)
+|-- CMakeLists.txt          CMake build for open.mp component, SA-MP plugin & client ASI
+|-- build-omp-windows.ps1   Builds open.mp component (and optional SA-MP/client) on Windows (MSVC)
+|-- build-omp-linux.sh      Builds open.mp component on Linux (CMake, 32-bit)
+|-- build-windows.sh        Builds SA-MP cvs.dll and vehskin.asi into dist/ (clang, Windows)
+|-- build-linux.sh          Builds SA-MP cvs.so into dist/ (Zig, Linux)
 |-- .gitattributes
 |-- .gitignore
 `-- README.md
@@ -120,18 +128,38 @@ zig version
 
 | Side | Requirement |
 | --- | --- |
-| Server | SA-MP server (all versions) for Windows (`cvs.dll`), or Linux (`cvs.so`, [beta](#linux-server-beta)) |
-| Client | SA-MP (all versions) with GTA: San Andreas 1.0 (US) and an ASI loader, such as Ultimate ASI Loader |
+| Server | **open.mp server** (native component `components/cvs.dll` or `components/cvs.so`, or legacy plugin via `pawn.legacy_plugins`), or **SA-MP server** (all versions) for Windows (`cvs.dll`) / Linux (`cvs.so`) |
+| Client | SA-MP / open.mp launcher with GTA: San Andreas 1.0 (US) and an ASI loader, such as Ultimate ASI Loader |
 | Network | The game server port must be open for both UDP (game traffic) and TCP (model downloads) |
 
 ## Building
 
-The build is split into one script per platform. Both write their output to `dist/`.
-
 | Script | Platform | Compiler | Output |
 | --- | --- | --- | --- |
+| `build-omp-windows.ps1` | Windows (PowerShell) | CMake + MSVC (Win32) | `dist/omp/cvs.dll` (native open.mp component), plus optional `dist/cvs.dll` & `dist/vehskin.asi` |
+| `build-omp-linux.sh` | Linux | CMake + 32-bit GCC/Clang (`-m32`) | `dist/omp/cvs.so` (native open.mp component), plus optional `dist/cvs.so` |
 | `build-windows.sh` | Windows (Git Bash or MSYS2) | `clang++` | `dist/cvs.dll`, `dist/vehskin.asi` |
 | `build-linux.sh` | Linux (or Windows with Zig) | `zig c++` | `dist/cvs.so` |
+
+### open.mp server component (CMake)
+
+On **Windows** (requires Visual Studio C++ build tools + CMake; MSVC is required so the C++ ABI matches `omp-server.exe`):
+
+```powershell
+# Build native open.mp component (dist/omp/cvs.dll)
+.\build-omp-windows.ps1 -Target omp
+
+# Or build open.mp component + legacy SA-MP plugin + client ASI together
+.\build-omp-windows.ps1 -Target all
+```
+
+On **Linux** (requires CMake and a 32-bit C++17 toolchain such as `g++-multilib`):
+
+```sh
+./build-omp-linux.sh omp
+```
+
+CMake automatically fetches `open.mp-sdk` via `FetchContent` if it is not already present in `server/omp-sdk/` (or you can pass `-OmpSdkDir <path>` / `OMP_SDK_DIR=<path>`).
 
 ### Windows
 
@@ -213,7 +241,17 @@ readelf -d dist/cvs.so | grep NEEDED  # should not list libstdc++.so.6
 
 ## Installation
 
-### Server
+### open.mp Server (Recommended — Native Component)
+
+1. Copy `dist/omp/cvs.dll` (Windows) or `dist/omp/cvs.so` (Linux) into your open.mp server's `components/` folder. Components load automatically — no `pawn.legacy_plugins` entry is needed.
+2. Copy `example/cvs.inc` to your Pawn include directory (e.g. `qawno/include/`).
+3. Include `<open.mp>` and `"cvs"` in your gamemode (see `example/example_omp.pwn`). `CVS_Start()` automatically reads `network.port` and `network.bind` from `config.json`.
+4. Create a `models/` folder in the server root (next to `omp-server.exe` / `omp-server`) and place your `.dff`, `.txd` and optional `.ifp` files in it, either directly or in `models/<id>/` sub-folders.
+5. Open the game port (`network.port`) for both UDP and TCP in your firewall.
+
+> **Alternative (Legacy Plugin Mode):** You can also load the SA-MP build (`dist/cvs.dll` or `dist/cvs.so`) in open.mp by placing it in `plugins/` and adding `"cvs"` to `pawn.legacy_plugins` in `config.json`. However, the native component in `components/` is recommended because it integrates directly with open.mp's vehicle pool, player lifecycle, `config.json`, and GMX reset.
+
+### SA-MP Server
 
 1. Copy `dist/cvs.dll` to the `plugins/` folder of your SA-MP server.
 2. Add the plugin to `server.cfg`:
