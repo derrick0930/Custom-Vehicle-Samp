@@ -1,25 +1,23 @@
-#include <a_samp>
-#include <zcmd>
+#include <open.mp>
 #include "cvs"
 
-new gPlayerVeh[MAX_PLAYERS];
+new gPlayerStockVeh[MAX_PLAYERS];
+new gPlayerCustomVeh[MAX_PLAYERS];
 
 main()
 {
-    print("Custom Vehicle Skin example");
+    print("Custom Vehicle Skin example (open.mp)");
 }
 
 public OnGameModeInit()
 {
     SetGameModeText("CVS Example");
-    AddPlayerClass(0, 1958.3783, 1343.1572, 15.3746, 270.1425, 0, 0, 0, 0, 0, 0);
+    AddPlayerClass(0, 1958.3783, 1343.1572, 15.3746, 270.1425, WEAPON_FIST, 0, WEAPON_FIST, 0, WEAPON_FIST, 0);
 
     CVS_LoadModels();
-    CVS_AddModel(20001, 411, "infernus_red.dff", "infernus_red.txd");
-    CVS_AddModel(20002, 451, "turismo_gold.dff", "turismo_gold.txd");
     CVS_Start();
 
-    printf("[CVS] %d custom model terdaftar", CVS_ModelCount());
+    printf("[CVS] %d custom model(s) registered", CVS_ModelCount());
     return 1;
 }
 
@@ -28,18 +26,24 @@ public OnPlayerConnect(playerid)
     if (IsPlayerNPC(playerid)) return 1;
 
     CVS_StartPlayerDownload(playerid);
-    gPlayerVeh[playerid] = INVALID_VEHICLE_ID;
-    SendClientMessage(playerid, 0xFFFFFFFF, "Gunakan /vehmodel [id], atau tekan tombol F3 untuk melihat daftar model.");
+    gPlayerStockVeh[playerid] = INVALID_VEHICLE_ID;
+    gPlayerCustomVeh[playerid] = INVALID_VEHICLE_ID;
+    SendClientMessage(playerid, 0xFFFFFFFF, "Use /veh [400-611] for stock cars, /vehmodel [20001+] for custom cars, or press F3.");
     return 1;
 }
 
 public OnPlayerDisconnect(playerid, reason)
 {
     CVS_ClearPlayerDownload(playerid);
-    if (gPlayerVeh[playerid] != INVALID_VEHICLE_ID)
+    if (gPlayerStockVeh[playerid] != INVALID_VEHICLE_ID)
     {
-        CVS_DestroyVehicle(gPlayerVeh[playerid]);
-        gPlayerVeh[playerid] = INVALID_VEHICLE_ID;
+        DestroyVehicle(gPlayerStockVeh[playerid]);
+        gPlayerStockVeh[playerid] = INVALID_VEHICLE_ID;
+    }
+    if (gPlayerCustomVeh[playerid] != INVALID_VEHICLE_ID)
+    {
+        CVS_DestroyVehicle(gPlayerCustomVeh[playerid]);
+        gPlayerCustomVeh[playerid] = INVALID_VEHICLE_ID;
     }
     return 1;
 }
@@ -47,7 +51,7 @@ public OnPlayerDisconnect(playerid, reason)
 forward OnPlayerCVSDownloadFinish(playerid);
 public OnPlayerCVSDownloadFinish(playerid)
 {
-    SendClientMessage(playerid, 0x66DD66FF, "[CVS] Semua model custom siap digunakan.");
+    SendClientMessage(playerid, 0x66DD66FF, "[CVS] All custom models are ready.");
     return 1;
 }
 
@@ -59,45 +63,78 @@ public OnPlayerRequestClass(playerid, classid)
     return 1;
 }
 
-CMD:vehmodel(playerid, params[])
+public OnPlayerCommandText(playerid, cmdtext[])
 {
-    if (isnull(params))
-        return SendClientMessage(playerid, 0xFFFFFFFF, "Gunakan: /vehmodel [id model, contoh 20001]");
-
-    new modelid = strval(params);
-    new Float:x, Float:y, Float:z, Float:a;
-    GetPlayerPos(playerid, x, y, z);
-    GetPlayerFacingAngle(playerid, a);
-    x += 4.0 * floatsin(-a, degrees);
-    y += 4.0 * floatcos(-a, degrees);
-
-    new vehicleid = INVALID_VEHICLE_ID;
-    if (modelid >= 400 && modelid <= 611)
+    // /veh [400-611] - spawn stock GTA:SA vehicle
+    if (strcmp(cmdtext, "/veh", true, 4) == 0 && (cmdtext[4] == '\0' || cmdtext[4] == ' '))
     {
-        vehicleid = CreateVehicle(modelid, x, y, z + 1.0, a, -1, -1, -1);
+        new pos = 4;
+        while (cmdtext[pos] == ' ') pos++;
+        if (cmdtext[pos] == '\0')
+            return SendClientMessage(playerid, 0xFFFFFFFF, "Usage: /veh [model id 400-611, e.g. 475]");
+
+        new modelid = strval(cmdtext[pos]);
+        if (modelid < 400 || modelid > 611)
+            return SendClientMessage(playerid, 0xFF5555FF, "Invalid stock vehicle model ID (400-611).");
+
+        new Float:x, Float:y, Float:z, Float:a;
+        GetPlayerPos(playerid, x, y, z);
+        GetPlayerFacingAngle(playerid, a);
+        x += 4.0 * floatsin(-a, degrees);
+        y += 4.0 * floatcos(-a, degrees);
+
+        new vehicleid = CreateVehicle(modelid, x, y, z + 1.0, a, -1, -1, -1);
+        if (vehicleid == INVALID_VEHICLE_ID)
+            return SendClientMessage(playerid, 0xFF5555FF, "Failed to create stock vehicle.");
+
+        if (gPlayerStockVeh[playerid] != INVALID_VEHICLE_ID)
+            DestroyVehicle(gPlayerStockVeh[playerid]);
+
+        gPlayerStockVeh[playerid] = vehicleid;
+        PutPlayerInVehicle(playerid, vehicleid, 0);
+
+        new msg[64];
+        format(msg, sizeof msg, "Spawned stock vehicle model %d.", modelid);
+        SendClientMessage(playerid, 0xFFFFFFFF, msg);
+        return 1;
     }
-    else if (modelid >= 20001)
+
+    // /vehmodel [20001-30000] - spawn custom CVS vehicle
+    if (strcmp(cmdtext, "/vehmodel", true, 9) == 0 && (cmdtext[9] == '\0' || cmdtext[9] == ' '))
     {
+        new pos = 9;
+        while (cmdtext[pos] == ' ') pos++;
+        if (cmdtext[pos] == '\0')
+            return SendClientMessage(playerid, 0xFFFFFFFF, "Usage: /vehmodel [custom model id 20001+, e.g. 20001]");
+
+        new modelid = strval(cmdtext[pos]);
+        if (modelid < 20001 || modelid > 30000)
+            return SendClientMessage(playerid, 0xFF5555FF, "Invalid custom model ID (20001-30000). Use /veh for stock vehicles.");
+
         if (CVS_GetBase(modelid) == 0)
-            return SendClientMessage(playerid, 0xFF5555FF, "Model custom tidak ditemukan.");
-        vehicleid = CVS_CreateVehicle(modelid, x, y, z + 1.0, a, -1, -1, -1);
+            return SendClientMessage(playerid, 0xFF5555FF, "Custom model not found.");
+
+        new Float:x, Float:y, Float:z, Float:a;
+        GetPlayerPos(playerid, x, y, z);
+        GetPlayerFacingAngle(playerid, a);
+        x += 4.0 * floatsin(-a, degrees);
+        y += 4.0 * floatcos(-a, degrees);
+
+        new vehicleid = CVS_CreateVehicle(modelid, x, y, z + 1.0, a, -1, -1, -1);
+        if (vehicleid == INVALID_VEHICLE_ID)
+            return SendClientMessage(playerid, 0xFF5555FF, "Failed to create custom vehicle.");
+
+        if (gPlayerCustomVeh[playerid] != INVALID_VEHICLE_ID)
+            CVS_DestroyVehicle(gPlayerCustomVeh[playerid]);
+
+        gPlayerCustomVeh[playerid] = vehicleid;
+        PutPlayerInVehicle(playerid, vehicleid, 0);
+
+        new msg[64];
+        format(msg, sizeof msg, "Spawned custom vehicle model %d.", modelid);
+        SendClientMessage(playerid, 0xFFFFFFFF, msg);
+        return 1;
     }
-    else
-    {
-        return SendClientMessage(playerid, 0xFF5555FF, "ID model tidak valid (400-611 atau 20001+).");
-    }
 
-    if (vehicleid == INVALID_VEHICLE_ID)
-        return SendClientMessage(playerid, 0xFF5555FF, "Gagal membuat kendaraan.");
-
-    if (gPlayerVeh[playerid] != INVALID_VEHICLE_ID)
-        CVS_DestroyVehicle(gPlayerVeh[playerid]);
-
-    gPlayerVeh[playerid] = vehicleid;
-    PutPlayerInVehicle(playerid, vehicleid, 0);
-
-    new msg[64];
-    format(msg, sizeof msg, "Kendaraan model %d dibuat.", modelid);
-    SendClientMessage(playerid, 0xFFFFFFFF, msg);
-    return 1;
+    return 0;
 }

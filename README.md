@@ -1,6 +1,6 @@
 # Custom Vehicle Skin
 
-Server-delivered custom vehicle models for all SA-MP versions.
+Server-delivered custom vehicle models for SA-MP and **open.mp** servers.
 
 ## Table of contents
 
@@ -31,9 +31,9 @@ Server-delivered custom vehicle models for all SA-MP versions.
 
 | Component | Output | Purpose |
 | --- | --- | --- |
-| Server plugin (`server/`) | `cvs.dll` / `cvs.so` | Registers and validates models (`.dff`, `.txd`, `.ifp`, `model.ini` folders), serves them over HTTP, coordinates `OnPlayerConnect` gating, and tracks download completion |
+| Server (`server/main.cpp`) | `dist/cvs.dll` / `dist/cvs.so` | Unified binary: works as a native open.mp component (`components/`) and as a SA-MP plugin (`plugins/`). Registers models, serves them over HTTP, reads `config.json` on open.mp, auto-tracks vehicles/players, and handles GMX cleanly |
 | Client plugin (`client/`) | `vehskin.asi` | Waits for `OnPlayerConnect`, renders a modern ImGui-style download table overlay, caches models, applies custom models/wheels/mudguards/lights, and swaps custom `.ifp` animations |
-| Gamemode include (`example/`) | `cvs.inc` | Pawn API used to gate `OnPlayerConnect` before login, create/track custom vehicles, and fire `OnPlayerCVSDownloadFinish` |
+| Gamemode include (`example/`) | `cvs.inc` | Pawn API (compatible with both `<a_samp>` and `<open.mp>`) used to gate `OnPlayerConnect` before login, create/track custom vehicles, and fire `OnPlayerCVSDownloadFinish` |
 
 Key features:
 
@@ -61,19 +61,23 @@ Key features:
 ```
 CustomVehicle/
 |-- client/
-|   |-- main.cpp          Client plugin source (vehskin.asi)
-|   `-- build.ps1         Legacy build script
+|   |-- main.cpp            Client plugin source (vehskin.asi)
+|   `-- build.ps1           Legacy build script
 |-- server/
-|   |-- main.cpp          Server plugin source (cvs.dll / cvs.so)
-|   `-- sdk/              SA-MP plugin SDK headers and sources
+|   |-- cvs_core.hpp        Shared server core (HTTP file server, models, AMX natives)
+|   |-- main.cpp            Unified SA-MP plugin + open.mp component (cvs.dll / cvs.so)
+|   |-- plugin.def          MSVC export table for SA-MP plugin
+|   `-- sdk/                SA-MP plugin SDK headers and sources
 |-- example/
-|   |-- cvs.inc           Pawn include (copy to pawno/include)
-|   `-- example.pwn       Example gamemode with the /vehmodel command
-|-- docs/                 Images used by this README
-|-- models/               Place your .dff, .txd and .ifp files here (ignored by Git)
-|-- dist/                 Build output (ignored by Git)
-|-- build-windows.sh      Builds cvs.dll and vehskin.asi into dist/ (clang, Windows)
-|-- build-linux.sh        Builds cvs.so into dist/ (Zig, Linux)
+|   |-- cvs.inc             Pawn include (supports both <a_samp> and <open.mp>)
+|   `-- example.pwn         Example gamemode for open.mp (<open.mp>)
+|-- docs/                   Images used by this README
+|-- models/                 Place your .dff, .txd and .ifp files here (ignored by Git)
+|-- dist/                   Build output (ignored by Git)
+|-- CMakeLists.txt          CMake build for unified server (SA-MP + open.mp) & client ASI
+|-- build-windows.ps1       Builds dist/cvs.dll and dist/vehskin.asi on Windows (MSVC)
+|-- build-windows.sh        Builds dist/cvs.dll and dist/vehskin.asi via CMake (Windows)
+|-- build-linux.sh          Builds dist/cvs.so via CMake (Linux or cross-compile with Zig)
 |-- .gitattributes
 |-- .gitignore
 `-- README.md
@@ -120,89 +124,81 @@ zig version
 
 | Side | Requirement |
 | --- | --- |
-| Server | SA-MP server (all versions) for Windows (`cvs.dll`), or Linux (`cvs.so`, [beta](#linux-server-beta)) |
-| Client | SA-MP (all versions) with GTA: San Andreas 1.0 (US) and an ASI loader, such as Ultimate ASI Loader |
+| Server | **open.mp server** (native component `components/cvs.dll` or `components/cvs.so`, or legacy plugin via `pawn.legacy_plugins`), or **SA-MP server** (all versions) for Windows (`cvs.dll`) / Linux (`cvs.so`) |
+| Client | SA-MP / open.mp launcher with GTA: San Andreas 1.0 (US) and an ASI loader, such as Ultimate ASI Loader |
 | Network | The game server port must be open for both UDP (game traffic) and TCP (model downloads) |
 
 ## Building
 
-The build is split into one script per platform. Both write their output to `dist/`.
+All build scripts use **CMake** and produce a single unified server binary (`dist/cvs.dll` or `dist/cvs.so`) that works in both SA-MP (`plugins/`) and open.mp (`components/`).
 
 | Script | Platform | Compiler | Output |
 | --- | --- | --- | --- |
-| `build-windows.sh` | Windows (Git Bash or MSYS2) | `clang++` | `dist/cvs.dll`, `dist/vehskin.asi` |
-| `build-linux.sh` | Linux (or Windows with Zig) | `zig c++` | `dist/cvs.so` |
+| `build-windows.ps1` | Windows (PowerShell) | CMake + MSVC (Win32) | `dist/cvs.dll`, `dist/vehskin.asi` |
+| `build-windows.sh` | Windows (Git Bash or MSYS2) | CMake + MSVC (preferred) or MinGW/Clang | `dist/cvs.dll`, `dist/vehskin.asi` |
+| `build-linux.sh` | Linux (or Windows with Zig) | CMake + 32-bit GCC/Clang (`-m32`) or `zig` | `dist/cvs.so` |
+
+CMake automatically fetches `open.mp-sdk` via `FetchContent` if it is not already present in `server/omp-sdk/` (or you can pass `-OmpSdkDir <path>` / `OMP_SDK_DIR=<path>`).
 
 ### Windows
 
-`build-windows.sh` compiles the server plugin and the client plugin in one go.
+> **Note for open.mp:** On Windows, `dist/cvs.dll` must be built with **MSVC** (Visual Studio Build Tools) so its C++ ABI matches `omp-server.exe` when placed in `components/`. Both `build-windows.ps1` and `build-windows.sh` automatically use MSVC when Visual Studio Build Tools are installed.
 
-1. Install the build tools listed under [Build tools (Windows)](#build-tools-windows), including Git for Windows.
-2. Open **Git Bash** and download the project:
+In **PowerShell**:
 
-   ```sh
-   git clone https://github.com/derrick0930/Costum-Vehicle-Samp.git
-   cd Costum-Vehicle-Samp
-   ```
+```powershell
+# Build both dist/cvs.dll and dist/vehskin.asi
+.\build-windows.ps1
 
-   If you downloaded a ZIP instead, extract it and run `cd` into the extracted folder (for example `cd CustomVehicle`).
+# Build only server or client
+.\build-windows.ps1 -Target server
+.\build-windows.ps1 -Target client
+```
 
-3. Check that the compiler is found:
+Or in **Git Bash** / **MSYS2**:
 
-   ```sh
-   clang++ --version
-   ```
+```sh
+./build-windows.sh
+```
 
-4. Run the build script:
-
-   ```sh
-   ./build-windows.sh
-   ```
-
-   If the script is not executable on your system, run `bash build-windows.sh` instead. From PowerShell, use `bash .\build-windows.sh`. Note that `vehskin.asi` links `-lwinhttp -ld3d9 -lgdi32 -lgdiplus`.
-
-5. Collect the results from the `dist/` folder:
-
-   | File | Goes to |
-   | --- | --- |
-   | `dist/cvs.dll` | The `plugins/` folder of your SA-MP server |
-   | `dist/vehskin.asi` | The GTA: San Andreas folder on each player's PC |
+If the script is not executable on your system, run `bash build-windows.sh` instead.
 
 | Command | Action |
 | --- | --- |
-| `./build-windows.sh` | Builds the server plugin and the client plugin |
+| `./build-windows.sh` | Builds `dist/cvs.dll` and `dist/vehskin.asi` |
 | `./build-windows.sh server` | Builds only `dist/cvs.dll` |
 | `./build-windows.sh client` | Builds only `dist/vehskin.asi` |
-| `./build-windows.sh clean` | Removes `cvs.dll` and `vehskin.asi` from `dist/` |
+| `./build-windows.sh clean` | Removes Windows build artifacts from `build/win32` and `dist/` |
 
-The script stops at the first error. To use a different compiler, set `CXX`, for example `CXX=/c/llvm/bin/clang++ ./build-windows.sh`.
+Collect the results from the `dist/` folder:
+
+| File | Goes to |
+| --- | --- |
+| `dist/cvs.dll` | `components/` (open.mp) or `plugins/` (SA-MP) |
+| `dist/vehskin.asi` | The GTA: San Andreas folder on each player's PC |
 
 ### Linux
 
-`build-linux.sh` builds the 32-bit SA-MP server plugin with Zig.
+`build-linux.sh` builds the unified 32-bit `dist/cvs.so` via CMake (using `-m32` natively on Linux, or `zig` when cross-compiling from Windows).
 
-1. Install Zig as described under [Build tools (Linux)](#build-tools-linux--cross-compile) and check it with `zig version`.
-2. From the project folder, run:
+```sh
+./build-linux.sh
+```
 
-   ```sh
-   ./build-linux.sh
-   ```
-
-   If the script is not executable, run `bash build-linux.sh` instead.
-
-3. Copy `dist/cvs.so` to the `plugins/` folder of your SA-MP Linux server.
+If the script is not executable, run `bash build-linux.sh` instead.
 
 | Command | Action |
 | --- | --- |
-| `./build-linux.sh` | Builds `dist/cvs.so` (same as `./build-linux.sh build`) |
-| `./build-linux.sh clean` | Removes `dist/cvs.so` |
+| `./build-linux.sh` | Builds `dist/cvs.so` |
+| `./build-linux.sh clean` | Removes Linux build artifacts from `build/linux32` and `dist/cvs.so` |
 
-The script stops at the first error. It reads two optional environment variables:
+Optional environment variables:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ZIG` | `zig` | Path to the Zig executable, for example `ZIG=/opt/zig/zig ./build-linux.sh` |
-| `TARGET` | `x86-linux-gnu.2.17` | Zig target triple. The `.2.17` suffix sets the minimum glibc version, so the plugin also loads on older distributions. Raise or lower it if your server needs a different glibc |
+| `USE_ZIG` | `0` | Set `USE_ZIG=1` on Linux to cross-compile with Zig instead of `-m32` |
+| `ZIG_TARGET` | `x86-linux-gnu.2.17` | Zig target triple. The `.2.17` suffix sets the minimum glibc version so the binary loads on older distributions |
+| `OMP_SDK_DIR` | *(empty)* | Optional path to a local `open.mp-sdk` checkout |
 
 To verify the result:
 
@@ -213,7 +209,17 @@ readelf -d dist/cvs.so | grep NEEDED  # should not list libstdc++.so.6
 
 ## Installation
 
-### Server
+### open.mp Server (Recommended — Native Component)
+
+1. Copy `dist/cvs.dll` (Windows) or `dist/cvs.so` (Linux) into your open.mp server's `components/` folder. Components load automatically — no `pawn.legacy_plugins` entry is needed.
+2. Copy `example/cvs.inc` to your Pawn include directory (e.g. `qawno/include/`).
+3. Include `<open.mp>` and `"cvs"` in your gamemode (see `example/example.pwn`). `CVS_Start()` automatically reads `network.port` and `network.bind` from `config.json`.
+4. Create a `models/` folder in the server root (next to `omp-server.exe` / `omp-server`) and place your `.dff`, `.txd` and optional `.ifp` files in it, either directly or in `models/<id>/` sub-folders.
+5. Open the game port (`network.port`) for both UDP and TCP in your firewall.
+
+> **Alternative (Legacy Plugin Mode):** You can also place `dist/cvs.dll` or `dist/cvs.so` in `plugins/` and add `"cvs"` to `pawn.legacy_plugins` in `config.json`. However, `components/` is recommended because it integrates directly with open.mp's vehicle pool, player lifecycle, `config.json`, and GMX reset.
+
+### SA-MP Server
 
 1. Copy `dist/cvs.dll` to the `plugins/` folder of your SA-MP server.
 2. Add the plugin to `server.cfg`:
@@ -442,8 +448,8 @@ A registration is rejected, and a message is written to the server log, when the
 | Models never download | TCP is blocked on the game port. Open the port for TCP in the firewall and any hosting panel |
 | Linker error about `winhttp`, `gdiplus`, or `pthread` | Wrong toolchain or missing runtime. Use an i686 target with the MinGW-w64 runtime (`-lwinhttp -ld3d9 -lgdi32 -lgdiplus`), as described under Building |
 | `$'\r': command not found` when running `build-windows.sh` or `build-linux.sh` | Git converted the line endings to CRLF. Run `dos2unix build-windows.sh build-linux.sh`, or re-clone after running `git config --global core.autocrlf false`. The included `.gitattributes` prevents this for new clones |
-| `error: 'zig' not found in PATH` when running `build-linux.sh` | Zig is not installed or not in `PATH`. Install it from <https://ziglang.org/download/>, or point the script at it with `ZIG=/path/to/zig ./build-linux.sh` |
-| `cvs.so` fails to load with a `GLIBC_x.y not found` error | The plugin was linked against a newer glibc than the server has. Lower the minimum with `TARGET=x86-linux-gnu.2.17 ./build-linux.sh` (or an older version) and rebuild |
+| `error: 'zig' not found in PATH` when running `build-linux.sh` | Zig is not installed or not in `PATH`. Install it from <https://ziglang.org/download/>, or add it to `PATH` |
+| `cvs.so` fails to load with a `GLIBC_x.y not found` error | The plugin was linked against a newer glibc than the server has. Lower the minimum with `ZIG_TARGET=x86-linux-gnu.2.17 ./build-linux.sh` (or an older version) and rebuild |
 | `cvs.so` fails to load with `wrong ELF class` or `cannot open shared object file` | The plugin is not 32-bit, or the path in `server.cfg` is wrong. Check it with `file dist/cvs.so` and make sure `plugins cvs.so` matches the file name |
 | Plugin fails to load on the server | The server and the DLL must both be 32-bit. Check that `plugins cvs` is present in `server.cfg` and that the plugin was built with `--kill-at` |
 

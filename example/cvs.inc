@@ -3,7 +3,7 @@
 #endif
 #define _cvs_included
 
-native CVS_Init(port);
+native CVS_Init(port = 0);
 native CVS_AddModel(customid, baseid, const dff[], const txd[]);
 native CVS_GetBase(customid);
 native CVS_ModelCount();
@@ -30,24 +30,35 @@ forward CVS_SyncTimer();
 public CVS_SyncTimer()
 {
     new Float:x, Float:y, Float:z;
+    #if defined _INC_open_mp
+    for (new v = 1; v <= MAX_VEHICLES; v++)
+    #else
     for (new v = 1, m = GetVehiclePoolSize(); v <= m; v++)
+    #endif
     {
         if (gCVS_VehModel[v] == 0) continue;
-        GetVehiclePos(v, x, y, z);
+        if (!GetVehiclePos(v, x, y, z))
+        {
+            gCVS_VehModel[v] = 0;
+            CVS_ClearVehicle(v);
+            continue;
+        }
         CVS_UpdateVehicle(v, x, y, z);
     }
 
     static cap[128], body[2048];
+    #if defined _INC_open_mp
+    for (new p = 0; p < MAX_PLAYERS; p++)
+    #else
     for (new p = 0, mp = GetPlayerPoolSize(); p <= mp; p++)
+    #endif
     {
+        if (gCVS_PlayerName[p][0] == '\0') continue;
         if (!IsPlayerConnected(p) || IsPlayerNPC(p)) continue;
-        if (gCVS_PlayerName[p][0] != '\0')
+        new st = CVS_GetDownloadDialog(gCVS_PlayerName[p], cap, sizeof(cap), body, sizeof(body));
+        if (st == 2)
         {
-            new st = CVS_GetDownloadDialog(gCVS_PlayerName[p], cap, sizeof(cap), body, sizeof(body));
-            if (st == 2)
-            {
-                CallLocalFunction("OnPlayerCVSDownloadFinish", "i", p);
-            }
+            CallLocalFunction("OnPlayerCVSDownloadFinish", "i", p);
         }
     }
     return 1;
@@ -83,31 +94,56 @@ stock CVS_ShowModelsPanel(playerid)
     return CVS_ToggleModelsPanel(name);
 }
 
-stock CVS_Start()
+stock CVS_Start(port = 0)
 {
     if (gCVS_Timer != -1) KillTimer(gCVS_Timer);
     gCVS_Timer = SetTimer("CVS_SyncTimer", CVS_SYNC_INTERVAL, true);
-    return CVS_Init(GetServerVarAsInt("port"));
+    if (port <= 0)
+    {
+        #if defined _INC_open_mp
+            port = GetConsoleVarAsInt("network.port");
+            if (port <= 0) port = GetConsoleVarAsInt("port");
+        #elseif defined GetConsoleVarAsInt
+            port = GetConsoleVarAsInt("port");
+        #else
+            port = GetServerVarAsInt("port");
+        #endif
+    }
+    return CVS_Init(port);
 }
 
-stock CVS_CreateVehicle(customid, Float:x, Float:y, Float:z, Float:angle, color1 = -1, color2 = -1, respawn_delay = -1)
+#if defined _INC_open_mp
+stock CVS_CreateVehicle(customid, Float:x, Float:y, Float:z, Float:angle, color1 = -1, color2 = -1, respawn_delay = -1, bool:addsiren = false)
 {
     new base = CVS_GetBase(customid);
     if (base == 0) return INVALID_VEHICLE_ID;
-    new vehicleid = CreateVehicle(base, x, y, z, angle, color1, color2, respawn_delay);
+    new vehicleid = CreateVehicle(base, x, y, z, angle, color1, color2, respawn_delay, addsiren);
     if (vehicleid == INVALID_VEHICLE_ID) return INVALID_VEHICLE_ID;
     gCVS_VehModel[vehicleid] = customid;
     CVS_SetVehicle(vehicleid, customid);
     CVS_UpdateVehicle(vehicleid, x, y, z);
     return vehicleid;
 }
+#else
+stock CVS_CreateVehicle(customid, Float:x, Float:y, Float:z, Float:angle, color1 = -1, color2 = -1, respawn_delay = -1, addsiren = 0)
+{
+    new base = CVS_GetBase(customid);
+    if (base == 0) return INVALID_VEHICLE_ID;
+    new vehicleid = CreateVehicle(base, x, y, z, angle, color1, color2, respawn_delay, addsiren);
+    if (vehicleid == INVALID_VEHICLE_ID) return INVALID_VEHICLE_ID;
+    gCVS_VehModel[vehicleid] = customid;
+    CVS_SetVehicle(vehicleid, customid);
+    CVS_UpdateVehicle(vehicleid, x, y, z);
+    return vehicleid;
+}
+#endif
 
 stock CVS_DestroyVehicle(vehicleid)
 {
     if (vehicleid < 1 || vehicleid > MAX_VEHICLES) return 0;
     gCVS_VehModel[vehicleid] = 0;
     CVS_ClearVehicle(vehicleid);
-    return DestroyVehicle(vehicleid);
+    return DestroyVehicle(vehicleid) ? 1 : 0;
 }
 
 stock CVS_GetVehicleModel(vehicleid)
